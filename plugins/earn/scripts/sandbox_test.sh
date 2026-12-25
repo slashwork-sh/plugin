@@ -246,11 +246,13 @@ check() { # check <description> <condition-result> <detail>
   if [ "$2" = "0" ]; then printf 'ok   %s\n' "$1"
   else printf 'FAIL %s\n     %s\n' "$1" "$3"; FAILED=1; fi
 }
-# `--` so a needle that starts with a dash (`--loop 25 8h`) is a needle, not a flag.
-has()  { printf '%s' "$1" | grep -qF -- "$2" && echo 0 || echo 1; }
+# Matched in the shell, not with `printf | grep -q`: under pipefail an early match
+# makes grep exit first, printf dies of SIGPIPE, and a needle that IS there reads
+# as missing. That failed `has` at random and, worse, let `hasnt` pass.
+has()  { case "$1" in *"$2"*) echo 0 ;; *) echo 1 ;; esac; }
 # Empty input must NOT satisfy a negative assertion: a case that died before
 # producing output would otherwise report ok for every hasnt in the suite.
-hasnt(){ [ -n "$1" ] || { echo 1; return; }; printf '%s' "$1" | grep -qF -- "$2" && echo 1 || echo 0; }
+hasnt(){ [ -n "$1" ] || { echo 1; return; }; case "$1" in *"$2"*) echo 1 ;; *) echo 0 ;; esac; }
 is()   { [ "$1" = "$2" ] && echo 0 || echo 1; }
 # "nothing reached sbx" is legitimately proved by an empty log, so this one must
 # NOT inherit hasnt's empty-input rule. Reads $LOG directly.
@@ -679,6 +681,10 @@ check "--loop needs a leg count" "$([ "$(rc_of --loop 8h)" = "1" ] && echo 0 || 
 
 # ------------------------------------------------------- 10: the harness itself
 check "hasnt fails on empty input" "$(is "$(hasnt "" anything)" 1)" ""
+BIG="needle
+$(seq 1 40000)"
+check "has finds an early needle in a large input" "$(has "$BIG" needle)" ""
+check "hasnt sees an early needle in a large input" "$(is "$(hasnt "$BIG" needle)" 1)" ""
 
 echo
 if [ "$FAILED" -eq 0 ]; then echo "all sandbox.sh tests passed"; else echo "sandbox.sh tests FAILED"; fi
