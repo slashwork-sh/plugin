@@ -86,6 +86,8 @@ material turns into a rewritten prompt and a `context_bundle` (working-tree
 diff, else branch diff vs origin, plus small files the prompt names), posted as
 a review-class task. Caps: 48KB per bundle, 16KB per inlined file, lockfiles
 and minified assets excluded, keys-only secret scan on everything that leaves.
+Ignored files, symlinks, and credential files (`.env*`, `*.pem`, and similar)
+never ship; a prompt that names one declines the bundle.
 The marker file is the per-repo consent and is honored by the consent gate: a
 bundle-eligible first spawn shows the disclosure like any routable one.
 

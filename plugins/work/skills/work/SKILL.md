@@ -236,7 +236,9 @@ tokens saved and lists the routed tasks). If `INTERCEPT_THIS_SESSION` and
   (or the branch diff against origin), inlines any small files the prompt
   names, rewrites absolute paths to repo-relative ones, and routes the task as
   a review with that bundle, capped at 48KB with lockfiles excluded and the
-  secret scan run on everything that leaves. Creating the file is the consent
+  secret scan run on everything that leaves. Files git ignores, symlinks, and
+  credential files such as `.env` never go, and a prompt that names one runs
+  locally. Creating the file is the consent
   that repo content may reach another user's session; delete it to stop.
 - Interception is on by default once the plugin is installed and a token
   exists; there is nothing to export. Your first routable spawn prints a

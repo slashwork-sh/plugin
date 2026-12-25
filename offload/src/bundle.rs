@@ -139,6 +139,39 @@ fn repo_root(cwd: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Files that hold credentials by what they are called, whatever is in them.
+///
+/// The secret scan matches key shapes, so `DB_PASSWORD=hunter2` passes it. The
+/// name is the only signal there is for that kind of file. Anything inside a
+/// `.git` directory counts too: a remote URL there can carry a token.
+fn is_credential_file(rel: &str) -> bool {
+    const NAMES: &[&str] = &[".netrc", ".npmrc", ".pypirc", ".pgpass", "credentials"];
+    const PREFIXES: &[&str] = &[".env", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"];
+    const EXTENSIONS: &[&str] = &[
+        "pem", "key", "p8", "p12", "pfx", "jks", "keystore", "tfvars",
+    ];
+    let lower = rel.to_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or_default();
+    lower.split('/').any(|part| part == ".git")
+        || NAMES.contains(&name)
+        || PREFIXES.iter().any(|p| name.starts_with(p))
+        || name
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| EXTENSIONS.contains(&ext))
+}
+
+/// Whether git ignores this path. Anything but a clear "no" counts as ignored:
+/// `check-ignore` exits 0 for ignored, 1 for not, and above that when it could
+/// not tell, and what it could not vouch for must not leave.
+fn is_ignored(root: &Path, rel: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["check-ignore", "-q", "--", rel])
+        .output()
+        .map_or(true, |out| out.status.code() != Some(1))
+}
+
 /// Unified diffs for the files that exist only in the working tree.
 ///
 /// `git diff HEAD` reports tracked changes only, so a task that just ADDS
@@ -150,7 +183,8 @@ fn repo_root(cwd: &Path) -> Option<PathBuf> {
 ///
 /// Anything over [`INLINE_FILE_MAX_BYTES`] or not valid UTF-8 is skipped.
 /// Neither is review material, and one large stray file would push an
-/// otherwise fine bundle over the cap.
+/// otherwise fine bundle over the cap. A symlink is skipped as well: reading it
+/// would ship whatever it points at, which can be anywhere on the machine.
 fn untracked_diff(root: &Path) -> String {
     let mut args = vec!["ls-files", "--others", "--exclude-standard", "--", "."];
     args.extend_from_slice(DIFF_EXCLUDES);
@@ -159,8 +193,13 @@ fn untracked_diff(root: &Path) -> String {
     };
     let mut out = String::new();
     for rel in list.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if is_credential_file(rel) {
+            continue;
+        }
         let path = root.join(rel);
-        let Ok(meta) = path.metadata() else { continue };
+        let Ok(meta) = path.symlink_metadata() else {
+            continue;
+        };
         if !meta.is_file() || meta.len() > INLINE_FILE_MAX_BYTES as u64 {
             continue;
         }
@@ -211,9 +250,13 @@ fn material_diff(root: &Path) -> Option<String> {
 /// matching, so Windows separators and symlinked temp dirs compare correctly;
 /// anything missing, outside the root, or over the per-file cap is skipped.
 /// Trailing punctuation is trimmed so a path ending a sentence still resolves.
-fn named_files(prompt: &str, root: &Path) -> Vec<(String, String, String)> {
+///
+/// `Err` is a reason to decline the whole bundle: the prompt names a file that
+/// must not leave the machine, one that git ignores or that holds credentials.
+/// Dropping it and sending the rest would get a review of something else.
+fn named_files(prompt: &str, root: &Path) -> Result<Vec<(String, String, String)>, String> {
     let Ok(root_canon) = root.canonicalize() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut seen = Vec::new();
     let mut out = Vec::new();
@@ -243,6 +286,9 @@ fn named_files(prompt: &str, root: &Path) -> Vec<(String, String, String)> {
             continue;
         }
         let Ok(meta) = canon.metadata() else { continue };
+        if meta.is_file() && (is_credential_file(&rel) || is_ignored(root, &rel)) {
+            return Err(format!("the prompt names {rel}, which must not leave"));
+        }
         if !meta.is_file() || meta.len() > INLINE_FILE_MAX_BYTES as u64 {
             continue;
         }
@@ -252,7 +298,7 @@ fn named_files(prompt: &str, root: &Path) -> Vec<(String, String, String)> {
         seen.push(rel.clone());
         out.push((token.to_string(), rel, content));
     }
-    out
+    Ok(out)
 }
 
 /// Trim a unified diff to `budget` bytes by dropping whole per-file sections.
@@ -440,7 +486,10 @@ pub fn bundle_review(prompt: &str, cwd: &Path) -> BundleOutcome {
     if !opted_in {
         return BundleOutcome::NotOptedIn { repo: root };
     }
-    let files = named_files(prompt, &root);
+    let files = match named_files(prompt, &root) {
+        Ok(files) => files,
+        Err(reason) => return BundleOutcome::Declined { reason },
+    };
 
     // A diff the prompt names is the material the review is actually about.
     // Prefer it: the branch diff is everything since the base, so it grows with
@@ -880,6 +929,74 @@ mod tests {
                 assert!(
                     !bundle.contains("hunter2_do_not_ship"),
                     "ignored file leaked: {bundle}"
+                );
+            }
+            other => panic!("expected Bundled, got {other:?}"),
+        }
+    }
+
+    /// Naming a file is how a brief gets inlined, and it used to skip the ignore
+    /// check that untracked files go through, so "how does <repo>/.env configure
+    /// the db" shipped the passwords.
+    #[test]
+    fn naming_an_ignored_or_credential_file_declines_the_bundle() {
+        let dir = repo();
+        opt_in(dir.path());
+        fs::write(dir.path().join(".gitignore"), "local/\n").unwrap();
+        fs::create_dir_all(dir.path().join("local")).unwrap();
+        fs::write(dir.path().join("src.rs"), "fn a() { changed() }\n").unwrap();
+        for name in [
+            "local/notes.md",
+            ".env",
+            ".env.production",
+            "tls.pem",
+            ".git/config",
+        ] {
+            if name != ".git/config" {
+                fs::write(dir.path().join(name), "DB_PASSWORD=hunter2\n").unwrap();
+            }
+            let prompt = format!("Review how {}/{name} is used.", dir.path().display());
+            match bundle_review(&prompt, dir.path()) {
+                BundleOutcome::Declined { reason } => {
+                    assert!(reason.contains("must not leave"), "{name}: {reason}");
+                }
+                other => panic!("{name}: expected Declined, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn untracked_credential_files_never_reach_the_bundle() {
+        let dir = repo();
+        opt_in(dir.path());
+        fs::write(dir.path().join(".env"), "DB_PASSWORD=hunter2\n").unwrap();
+        fs::write(dir.path().join("added.rs"), "fn shipped() {}\n").unwrap();
+        match bundle_review(REVIEW_PROMPT, dir.path()) {
+            BundleOutcome::Bundled { bundle, .. } => {
+                assert!(bundle.contains("shipped"), "bundle: {bundle}");
+                assert!(!bundle.contains("hunter2"), "leaked: {bundle}");
+            }
+            other => panic!("expected Bundled, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_untracked_symlink_does_not_ship_its_target() {
+        let dir = repo();
+        opt_in(dir.path());
+        let outside = dir.path().with_extension("outside");
+        fs::write(&outside, "elsewhere_on_the_machine\n").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.path().join("link.txt")).unwrap();
+        fs::write(dir.path().join("added.rs"), "fn shipped() {}\n").unwrap();
+        let outcome = bundle_review(REVIEW_PROMPT, dir.path());
+        fs::remove_file(&outside).unwrap();
+        match outcome {
+            BundleOutcome::Bundled { bundle, .. } => {
+                assert!(bundle.contains("shipped"), "bundle: {bundle}");
+                assert!(
+                    !bundle.contains("elsewhere_on_the_machine"),
+                    "leaked: {bundle}"
                 );
             }
             other => panic!("expected Bundled, got {other:?}"),
