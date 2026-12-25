@@ -145,8 +145,13 @@ printf '%s' "$TOKENS" | grep -qE '^[0-9]+$' || TOKENS=0
 # so the loop reports it, drops the staged job, and carries on; the requester
 # sees an expiry rather than a leak.
 SECRET_SHAPE='(sk-[A-Za-z0-9]{20,}|sk-(proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|sk_(live|test)_|rk_live_|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_|glpat-|AKIA[0-9A-Z]{12}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|-----BEGIN [A-Z ]*PRIVATE KEY|xox[baprs]-[A-Za-z0-9-]{10,}|sw_[A-Za-z0-9_-]{30,}|sk-ant-[A-Za-z0-9_-]{20,})'
-if printf '%s' "$ARTIFACT" | grep -qE "$SECRET_SHAPE"; then
-  echo "slashwork: REFUSING to submit task $ID: the artifact contains a credential-shaped token" >&2
+# Count the matches, never `grep -q` (or >/dev/null, which GNU grep treats the
+# same way): both exit at the first hit, printf takes a SIGPIPE on a large
+# artifact, and pipefail turns "found one" into "found none". Only a clean "no
+# match" (status 1) may pass, so a scan that could not run refuses too.
+SECRET_HITS=$(printf '%s' "$ARTIFACT" | grep -cE -- "$SECRET_SHAPE")
+if [ "$?" -ne 1 ]; then
+  echo "slashwork: REFUSING to submit task $ID: the artifact contains a credential-shaped token (${SECRET_HITS:-?} line(s))" >&2
   FAIL_MARKER="/tmp/slashwork-submit-fail-${SESSION_ID}.json"
   jq -nc --arg id "$ID" '{id:$id, code:"secret", detail:"artifact carried a credential-shaped token and was not sent"}' \
     > "$FAIL_MARKER" 2>/dev/null || true
