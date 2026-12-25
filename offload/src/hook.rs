@@ -385,7 +385,7 @@ mod tests {
     #[test]
     fn missing_prompt_reads_as_empty() {
         let e = Envelope::parse(r#"{"tool_name":"Task","tool_input":{}}"#);
-        assert!(e.tool_input.prompt.is_empty());
+        assert_eq!(e.tool_input.prompt, "");
     }
 
     #[test]
