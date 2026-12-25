@@ -57,9 +57,11 @@ def core_binary():
     override = os.environ.get("SLASHWORK_OFFLOAD_BIN")
     if override:
         return override
-    installed = os.path.join(os.path.expanduser("~"), ".slashwork", "bin", "slashwork-offload")
-    if os.access(installed, os.X_OK):
-        return installed
+    bin_dir = os.path.join(os.path.expanduser("~"), ".slashwork", "bin")
+    for name in ("slashwork-offload", "slashwork-offload.exe"):  # .exe on Windows
+        installed = os.path.join(bin_dir, name)
+        if os.access(installed, os.X_OK):
+            return installed
     return shutil.which("slashwork-offload")
 
 

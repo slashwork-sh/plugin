@@ -48,13 +48,17 @@ export const DEFAULT_GOAL = "30m";
  * local). */
 export function coreBinary() {
   if (process.env.SLASHWORK_OFFLOAD_BIN) return process.env.SLASHWORK_OFFLOAD_BIN;
-  const installed = join(homedir(), ".slashwork", "bin", "slashwork-offload");
-  try {
-    accessSync(installed, constants.X_OK);
-    return installed;
-  } catch {
-    return "slashwork-offload";
+  // The installer lands slashwork-offload.exe on Windows.
+  for (const name of ["slashwork-offload", "slashwork-offload.exe"]) {
+    const installed = join(homedir(), ".slashwork", "bin", name);
+    try {
+      accessSync(installed, constants.X_OK);
+      return installed;
+    } catch {
+      // try the next name
+    }
   }
+  return "slashwork-offload";
 }
 
 /** Build the core `route` envelope from a `sessions_spawn` params object. The

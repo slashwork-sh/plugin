@@ -18,8 +18,10 @@ import collections
 import importlib.util
 import json
 import os
+import tempfile
 import unittest
 from collections import namedtuple
+from unittest import mock
 
 # Load __init__.py as a standalone module (it is a Hermes plugin package, not on
 # the import path). Stdlib-only, no side effects on import.
@@ -83,6 +85,21 @@ class SpawnPromptTests(unittest.TestCase):
         self.assertEqual(env["harness"], "hermes")
         self.assertEqual(env["tool_name"], "delegate_task")
         self.assertEqual(env["spawn"]["prompt"], "do it")
+
+
+class CoreBinaryTests(unittest.TestCase):
+    def test_finds_the_installed_binary_under_either_name(self):
+        # The installer lands slashwork-offload.exe on Windows.
+        for name in ("slashwork-offload", "slashwork-offload.exe"):
+            with tempfile.TemporaryDirectory() as home:
+                path = os.path.join(home, ".slashwork", "bin", name)
+                os.makedirs(os.path.dirname(path))
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write("")
+                os.chmod(path, 0o755)
+                env = {"HOME": home, "USERPROFILE": home, "PATH": ""}
+                with mock.patch.dict(os.environ, env, clear=True):
+                    self.assertEqual(hermes.core_binary(), path)
 
 
 class SingleDelegationTests(unittest.TestCase):
