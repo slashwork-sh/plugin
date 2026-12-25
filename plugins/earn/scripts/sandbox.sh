@@ -391,19 +391,42 @@ fi
 # config in a scratch directory that contains nothing else. The loop keeps its
 # state in /tmp inside the box and the artifact is the worker's final message,
 # so the copy is all it needs; a task that writes into it writes into a
-# throwaway that is wiped on the next create, which --loop does every leg.
+# throwaway that is wiped on the next earn.
 WS="$HOME/.slashwork/sandbox-ws/$NAME"
-stage_workspace() {
-  if ! { rm -rf "$WS" && mkdir -p "$WS" && chmod 700 "$WS"; }; then
-    fail "could not stage $WS"
-  fi
+# Kept outside the mount, so a task cannot forge it.
+WS_SUM="$HOME/.slashwork/sandbox-ws/.$NAME.sum"
+config_sum() {
+  ( cd "$HERE" && find settings.json CLAUDE.md README.md .claude -type f -exec cksum {} + 2>/dev/null | sort )
+}
+fill_workspace() {
   for f in settings.json CLAUDE.md README.md; do
     [ -f "$HERE/$f" ] && cp "$HERE/$f" "$WS/$f"
   done
   [ -d "$HERE/.claude" ] && cp -R "$HERE/.claude" "$WS/.claude"
+  config_sum > "$WS_SUM"
   # Never the launcher itself, the host token, or anything a task could use to
   # learn where it really is.
   return 0
+}
+stage_workspace() {
+  if ! { rm -rf "$WS" && mkdir -p "$WS" && chmod 700 "$WS"; }; then
+    fail "could not stage $WS"
+  fi
+  fill_workspace
+}
+# The same copy into a box that already exists, so a tuned CLAUDE.md is used and
+# anything a task wrote into the old copy is not. The directory is the mount, so
+# it is emptied, never replaced. The box is stopped first: tasks can write here,
+# and a process still running in the box could swap in a symlink between the
+# delete and the copy and have the host write through it.
+refresh_workspace() {
+  sbx stop "$NAME" >/dev/null 2>&1
+  if ! { mkdir -p "$WS" && find "$WS" -mindepth 1 -delete; }; then
+    fail "could not refresh the box's copy of the earner config at $WS"
+  fi
+  [ "$(config_sum)" = "$(cat "$WS_SUM" 2>/dev/null)" ] \
+    || say "SANDBOX: earner config changed since the last run; the box gets the new copy"
+  fill_workspace
 }
 if [ "$MODE" != "lock" ] && [ "$MODE" != "unlock" ] && ! sbx ls -q 2>/dev/null | grep -qx "$NAME"; then
   stage_workspace
@@ -411,6 +434,8 @@ if [ "$MODE" != "lock" ] && [ "$MODE" != "unlock" ] && ! sbx ls -q 2>/dev/null |
   sbx create --name "$NAME" --memory "$MEM" --cpus "$CPUS" claude "$WS" \
     || fail "sbx create failed"
   CREATED=1
+elif [ "$MODE" = "earn" ]; then
+  refresh_workspace
 fi
 
 # ------------------------------------------------------------------- policy
@@ -589,14 +614,13 @@ own_in_box() { # own_in_box <path inside the box>
 # does not have to re-run /earn init inside the box. It lands outside the shared
 # workspace, so it does not appear in the host folder.
 if [ -f "$HOME/.slashwork/token" ]; then
-  # Present AND readable by the agent; a root-owned leftover must be redone.
-  if ! sbx exec "$NAME" sh -c "[ -r \"$SB_HOME/.slashwork/token\" ]" 2>/dev/null; then
-    say "SANDBOX: copying the slashwork token in"
-    sbx exec "$NAME" sh -c "mkdir -p \"$SB_HOME/.slashwork\"" >/dev/null 2>&1
-    sbx cp "$HOME/.slashwork/token" "$NAME:$SB_HOME/.slashwork/token" >/dev/null 2>&1 \
-      || say "SANDBOX: warning, token copy failed; run /earn init inside the sandbox"
-    own_in_box "$SB_HOME/.slashwork/token"
-  fi
+  # Every time, not only when the box lacks one: the host's may have been
+  # re-issued since, and the box would keep the rejected token until --rebuild.
+  say "SANDBOX: copying the slashwork token in"
+  sbx exec "$NAME" sh -c "mkdir -p \"$SB_HOME/.slashwork\"" >/dev/null 2>&1
+  sbx cp "$HOME/.slashwork/token" "$NAME:$SB_HOME/.slashwork/token" >/dev/null 2>&1 \
+    || say "SANDBOX: warning, token copy failed; run /earn init inside the sandbox"
+  own_in_box "$SB_HOME/.slashwork/token"
 else
   say "SANDBOX: no host token at ~/.slashwork/token; run /earn init inside the sandbox"
 fi

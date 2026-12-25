@@ -539,8 +539,11 @@ check "tightens the copied token to 600" "$(has "$LOGGED" "chmod 600")" "$LOGGED
 check "hands the copied token to the box user" \
   "$(has "$LOGGED" "exec -u root test-earner sh -c chown")" "$LOGGED"
 
+# A token already in the box may be the dead one that `/earn init --reauth` just
+# replaced on the host, so presence there is no reason to skip the copy.
 OUT=$(STUB_EXISTS=1 STUB_TOKEN_IN_BOX=1 run_case); LOGGED=$(cat "$LOG")
-check "token already in the box: no second copy" "$(hasnt "$LOGGED" ".slashwork/token test-earner")" "$LOGGED"
+check "token already in the box: the host's copy replaces it" \
+  "$(has "$LOGGED" "cp $HOME/.slashwork/token test-earner:/home/agent/.slashwork/token")" "$LOGGED"
 
 OUT=$(STUB_EXISTS=1 STUB_TOKEN_IN_BOX=0 STUB_FAIL=cp run_case)
 check "warns when the token copy fails" "$(has "$OUT" "token copy failed")" "$OUT"
@@ -734,6 +737,30 @@ check "the posture override still covers an unreadable lock" "$(has "$LOGGED" "d
 
 OUT=$(run_case --unlock)
 check "--unlock on a box that does not exist refuses" "$(has "$OUT" "nothing to unlock")" "$OUT"
+
+# ----------------------------------------- 14: config edits reach an existing box
+# The launcher tells the earner to tune CLAUDE.md, so a plain re-run has to carry
+# the edit in. It also has to undo whatever a task left in the mounted copy.
+reset_state
+printf '# v1\n' > "$WORK/CLAUDE.md"
+STUB_EXISTS=0 run_keep >/dev/null
+STAGED="$HOME/.slashwork/sandbox-ws/test-earner"
+inode() { stat -c %i "$1" 2>/dev/null || stat -f %i "$1"; }
+BEFORE=$(inode "$STAGED")
+OUT=$(run_keep)
+check "a re-run with no edits does not claim any" "$(hasnt "$OUT" "earner config changed")" "$OUT"
+printf '# TUNED\n' > "$WORK/CLAUDE.md"
+printf 'planted\n' > "$STAGED/planted.md"
+printf 'host file\n' > "$TMP/victim"
+rm -f "$STAGED/settings.json"; ln -s "$TMP/victim" "$STAGED/settings.json"
+OUT=$(run_keep)
+check "an edited CLAUDE.md reaches the existing box" "$(is "$(cat "$STAGED/CLAUDE.md")" "# TUNED")" "$OUT"
+check "the refresh says the config changed" "$(has "$OUT" "earner config changed")" "$OUT"
+check "a file a task planted is gone" "$([ ! -e "$STAGED/planted.md" ] && echo 0 || echo 1)" ""
+check "the mounted directory itself is kept" "$(is "$(inode "$STAGED")" "$BEFORE")" ""
+check "a planted symlink is not written through" "$(is "$(cat "$TMP/victim")" "host file")" ""
+check "the planted symlink is replaced by the real settings" \
+  "$([ ! -L "$STAGED/settings.json" ] && jq -e '.sandbox.name == "test-earner"' "$STAGED/settings.json" >/dev/null && echo 0 || echo 1)" ""
 
 # ------------------------------------------------ 12: a leg ends when the run does
 # Claude Code stays interactive after the summary, so only the marker says the
