@@ -70,6 +70,7 @@ SH
 #   STUB_EXISTS=1        the named sandbox already exists
 #   STUB_GLOBAL_ALLOW=1  the global policy allows the canary (i.e. not deny-all)
 #   STUB_CHECK_GARBAGE=1 `policy check` emits something unparseable
+#   STUB_SB_CHECK_GARBAGE=1  same, but only when asked about the sandbox
 #   STUB_SB_HOME=...     what the in-box $HOME probe returns (default /home/agent)
 #   STUB_TOOLS=0         jq/curl are missing in the box
 #   STUB_PLUGIN=1        the earn plugin is already installed in the box
@@ -148,6 +149,7 @@ case "$1" in
         done
         case "$*" in
           *--sandbox*)
+            if [ "${STUB_SB_CHECK_GARBAGE:-0}" = "1" ]; then echo "ERROR: ?"; exit 0; fi
             if [ -f "$ALLOWED" ] && grep -qxF "$host" "$ALLOWED"; then
               echo '{"allowed":true}'
             else
@@ -691,6 +693,47 @@ check "--loop creates a fresh box for each leg" \
   "$([ "$(printf '%s\n' "$LOGGED" | grep -c '^create --name test-earner')" -ge 2 ] && echo 0 || echo 1)" "$LOGGED"
 check "--loop reports when all legs are done" "$(has "$OUT" "all 2 legs done")" "$OUT"
 check "--loop needs a leg count" "$([ "$(rc_of --loop 8h)" = "1" ] && echo 0 || echo 1)" ""
+
+# --------------------------------------- 13: no earn with the setup egress open
+# The lock used to run only in the process that created the box, so any earn on
+# a box left open by --unlock, or by a first run that died before the lock, ran
+# strangers' prompts with github and npm writable.
+reset_state
+STUB_EXISTS=0 run_keep >/dev/null
+OUT=$(run_keep --unlock); LOGGED=$(cat "$LOG")
+check "--unlock starts no session" "$(hasnt "$LOGGED" "dangerously-skip-permissions")" "$LOGGED"
+OUT=$(run_keep); LOGGED=$(cat "$LOG")
+check "an earn after --unlock closes the setup egress first" "$(has "$OUT" "locked. github.com is denied")" "$OUT"
+check "an earn after --unlock still starts" "$(has "$LOGGED" "dangerously-skip-permissions")" "$LOGGED"
+check "github is denied after that earn" "$(has "$(run_keep --check)" "github.com  denied")" ""
+
+reset_state
+STUB_EXISTS=0 STUB_SB_HOME='' run_keep >/dev/null   # dies on the HOME probe, box left open
+check "the interrupted run did leave github open" "$(has "$(run_keep --check)" "github.com  allowed")" ""
+OUT=$(run_keep); LOGGED=$(cat "$LOG")
+check "a re-run after an interrupted first run locks the box" "$(has "$OUT" "locked. github.com is denied")" "$OUT"
+check "github is denied after that re-run" "$(has "$(run_keep --check)" "github.com  denied")" ""
+
+reset_state
+STUB_EXISTS=0 STUB_RM_NOOP=1 run_keep >/dev/null    # refused, box left open
+OUT=$(STUB_RM_NOOP=1 run_keep); LOGGED=$(cat "$LOG")
+check "a re-run after a refused lock refuses again" "$(has "$OUT" "Refusing to run the box open")" "$OUT"
+check "a re-run after a refused lock starts no session" "$(hasnt "$LOGGED" "dangerously-skip-permissions")" "$LOGGED"
+
+# npm accepts writes just as github does, so github alone does not prove a lock.
+reset_state
+STUB_EXISTS=0 run_keep >/dev/null
+printf 'registry.npmjs.org\n' >> "$TMP_STATE/allowed"
+OUT=$(STUB_RM_NOOP=1 run_keep); LOGGED=$(cat "$LOG")
+check "an open npm registry refuses the run" "$(hasnt "$LOGGED" "dangerously-skip-permissions")" "$OUT"
+
+OUT=$(STUB_EXISTS=0 STUB_SB_CHECK_GARBAGE=1 run_case); LOGGED=$(cat "$LOG")
+check "a lock that cannot be confirmed starts no session" "$(hasnt "$LOGGED" "dangerously-skip-permissions")" "$OUT"
+OUT=$(STUB_EXISTS=0 STUB_SB_CHECK_GARBAGE=1 SLASHWORK_SKIP_POSTURE_CHECK=1 run_case); LOGGED=$(cat "$LOG")
+check "the posture override still covers an unreadable lock" "$(has "$LOGGED" "dangerously-skip-permissions")" "$OUT"
+
+OUT=$(run_case --unlock)
+check "--unlock on a box that does not exist refuses" "$(has "$OUT" "nothing to unlock")" "$OUT"
 
 # ------------------------------------------------ 12: a leg ends when the run does
 # Claude Code stays interactive after the summary, so only the marker says the

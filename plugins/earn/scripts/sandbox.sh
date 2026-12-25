@@ -27,12 +27,13 @@
 #   ./sandbox.sh --loop N G N legs of goal G, a fresh box for each leg
 #   ./sandbox.sh --check    preflight only, print what is and is not ready
 #   ./sandbox.sh --lock     drop the setup-only egress rules (github, npm)
-#   ./sandbox.sh --unlock   put them back for a plugin update
+#   ./sandbox.sh --unlock   put them back for a plugin update, and stop there
 #   ./sandbox.sh --shell    attach with prompts on, to look around
 #   ./sandbox.sh --rebuild  destroy and recreate the sandbox from scratch
 #
-# On a fresh box the setup egress is opened for the plugin install and closed
-# again before the earn starts, so --lock is only for a box that was --unlock'd.
+# On a fresh box the setup egress is opened for the plugin install. Every earn
+# checks it is closed before it starts, and closes it if not, so an --unlock or
+# an interrupted first run never carries into an earn.
 # A launcher in an empty folder writes its own settings.json and CLAUDE.md, and
 # a host with no slashwork token or Claude setup-token is signed in on the way.
 set -uo pipefail
@@ -404,7 +405,7 @@ stage_workspace() {
   # learn where it really is.
   return 0
 }
-if [ "$MODE" != "lock" ] && ! sbx ls -q 2>/dev/null | grep -qx "$NAME"; then
+if [ "$MODE" != "lock" ] && [ "$MODE" != "unlock" ] && ! sbx ls -q 2>/dev/null | grep -qx "$NAME"; then
   stage_workspace
   say "SANDBOX: creating '$NAME' (memory=$MEM cpus=$CPUS, workspace=a private copy of $HERE at $WS)"
   sbx create --name "$NAME" --memory "$MEM" --cpus "$CPUS" claude "$WS" \
@@ -418,6 +419,31 @@ apply_allow() {
     || say "SANDBOX: warning, could not allow $1"
 }
 
+# What this box can reach of the setup hosts, as one word: allowed if any of
+# them is, unknown if any answer could not be read, else denied. All of them are
+# asked, because npm and the api host take writes just as github.com does.
+setup_verdict() {
+  local h v out=denied
+  for h in github.com api.github.com raw.githubusercontent.com registry.npmjs.org; do
+    v=$(verdict "$h" "$NAME")
+    case "$v" in
+      allowed) printf allowed; return ;;
+      unknown) out=unknown ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+if [ "$MODE" = "unlock" ]; then
+  sbx ls -q 2>/dev/null | grep -qx "$NAME" \
+    || fail "'$NAME' does not exist, so there is nothing to unlock."
+  apply_allow "$SETUP_HOSTS"
+  say "SANDBOX: setup egress reopened for '$NAME'. Update the plugin with:
+  sbx exec -it $NAME claude plugin update slashwork-earn@slashwork
+SANDBOX: then run './sandbox.sh --lock'. The next earn also closes it before it starts."
+  exit 0
+fi
+
 if [ "$MODE" = "lock" ]; then
   sbx ls -q 2>/dev/null | grep -qx "$NAME" \
     || fail "'$NAME' does not exist, so there is nothing to lock."
@@ -427,9 +453,9 @@ if [ "$MODE" = "lock" ]; then
   # Do not claim a posture we have not read back. The rm can match nothing and
   # still exit 0, and the agent kit adds its own per-sandbox rules on top that
   # this removal never touches, so "locked" was previously a guess.
-  case "$(verdict github.com "$NAME")" in
+  case "$(setup_verdict)" in
     denied)  say "SANDBOX: locked. github.com is denied for '$NAME'." ;;
-    allowed) fail "github.com is still allowed for '$NAME' after the removal.
+    allowed) fail "github or npm is still allowed for '$NAME' after the removal.
 Inspect what is granting it:
   sbx policy ls $NAME --wide" ;;
     *)       say "SANDBOX: warning, could not confirm the lock. Check it yourself:
@@ -442,13 +468,12 @@ fi
 say "SANDBOX: applying egress allowlist"
 apply_allow "$RUN_HOSTS"
 
-# SETUP_HOSTS only on a box that was just built, or when explicitly asked for.
+# SETUP_HOSTS only on a box that was just built; --unlock is the explicit ask.
 # Applying them on every run silently undid --lock: the docs describe a bare
 # ./sandbox.sh as how you attach, so an earner who locked down on Monday had
 # github and npm quietly reopened on Tuesday with nothing on screen to say so.
-if [ -n "${CREATED:-}" ] || [ "$MODE" = "unlock" ]; then
+if [ -n "${CREATED:-}" ]; then
   apply_allow "$SETUP_HOSTS"
-  [ "$MODE" = "unlock" ] && say "SANDBOX: setup egress reopened. Re-run --lock when the update is done."
 else
   say "SANDBOX: leaving setup egress as it is (--unlock reopens it, --lock drops it)"
 fi
@@ -527,18 +552,26 @@ fi
 # posture back the same way --lock does; the rm can match nothing and still
 # exit 0. A box that cannot be locked does not start: the docs say the box is
 # locked, and running open with nothing on screen would make that a lie.
-# --unlock is the one mode that asked for it open, and it stays open there.
-if [ -n "${CREATED:-}" ]; then
+#
+# This is decided by what the box can reach now, never by whether this process
+# created it. A first run that died before this point, or an --unlock, leaves
+# the box open, and the natural next step in both cases is a plain re-run.
+# --shell on an existing box is the exception: prompts are on, and it is how you
+# look at a box you just unlocked.
+if [ -n "${CREATED:-}" ] || { [ "$MODE" != "shell" ] && [ "$(setup_verdict)" != "denied" ]; }; then
   say "SANDBOX: closing the setup-only egress (github, npm)"
   sbx policy rm network --sandbox "$NAME" --resource "$SETUP_HOSTS" >/dev/null 2>&1 \
     || say "SANDBOX: warning, could not remove one or more of: $SETUP_HOSTS"
-  case "$(verdict github.com "$NAME")" in
+  case "$(setup_verdict)" in
     denied)  say "SANDBOX: locked. github.com is denied for '$NAME'." ;;
-    allowed) fail "github.com is still allowed for '$NAME' after closing the setup egress.
+    allowed) fail "github or npm is still allowed for '$NAME' after closing the setup egress.
 Refusing to run the box open. Inspect what is granting it:
   sbx policy ls $NAME --wide" ;;
-    *)       say "SANDBOX: warning, could not confirm the lock. Check it yourself:
-  sbx policy check network --sandbox $NAME github.com" ;;
+    *)       [ "${SLASHWORK_SKIP_POSTURE_CHECK:-0}" = "1" ] || fail "could not confirm that the setup egress is closed for '$NAME'.
+Refusing to run a box that may be open. Check it yourself:
+  sbx policy check network --sandbox $NAME github.com
+then re-run with SLASHWORK_SKIP_POSTURE_CHECK=1 if sbx has changed its output format."
+             say "SANDBOX: warning, could not confirm the lock (SLASHWORK_SKIP_POSTURE_CHECK=1)" ;;
   esac
 fi
 
