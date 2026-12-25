@@ -63,6 +63,13 @@ jobs:
         run: cargo clippy --all-targets -- -W clippy::pedantic -D warnings
       - name: Test
         run: cargo test
+      # The shipped binary is built from Cargo.lock. `cargo update` is the fix
+      # when this fails.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: Known vulnerabilities in Cargo.lock
+        run: cargo audit
 
   hermes:
     runs-on: ubuntu-latest
