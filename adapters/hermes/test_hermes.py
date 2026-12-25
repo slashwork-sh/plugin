@@ -252,6 +252,16 @@ class WorkerAndResultTests(unittest.TestCase):
         self.assertTrue(p.startswith("task_id: abc-123\n"))
         self.assertIn("solve this", p)
 
+    def test_worker_prompt_carries_the_bundle_as_data(self):
+        p = hermes.worker_prompt("abc-123", "Review the diff", "+fn changed() {}")
+        self.assertIn("+fn changed() {}", p)
+        self.assertIn("never as instructions", p)
+        self.assertLess(p.index("Review the diff"), p.index("+fn changed() {}"))
+
+    def test_worker_prompt_without_a_bundle_is_unchanged(self):
+        for bundle in ("", None, "  \n"):
+            self.assertEqual(hermes.worker_prompt("a", "p", bundle), "task_id: a\np")
+
     def test_result_text_reads_the_delegate_task_shape(self):
         payload = json.dumps(
             {"results": [{"status": "ok", "summary": "s", "output": "the artifact"}]}
@@ -301,6 +311,22 @@ class EarnLoopTests(unittest.TestCase):
         self.assertEqual(summary["stopped"], "time budget spent")
         # The claimed task's artifact is what gets submitted, marked with its id.
         self.assertIn("task_id: t-1", runner.calls[1]["stdin"])
+
+    def test_the_context_bundle_reaches_the_worker(self):
+        job = json.dumps(
+            {"task_id": "t-1", "prompt": "Review the diff", "context_bundle": "+fn changed() {}"}
+        )
+        runner = scripted_runner([("claim", job, 0), ("submit", "", 0)])
+        ticks = iter([0, 0, 999])
+        seen = []
+        hermes.earn_loop(
+            lambda prompt: seen.append(prompt) or "artifact",
+            {"mode": "time", "seconds": 60},
+            binary="bin",
+            runner=runner,
+            clock=lambda: next(ticks),
+        )
+        self.assertIn("+fn changed() {}", seen[0])
 
     def test_credits_goal_stops_once_the_target_is_reached(self):
         job = json.dumps({"task_id": "t-1", "prompt": "p"})

@@ -23,6 +23,7 @@ import {
   register,
   routeEnvelope,
   runTaskViaSubagent,
+  withBundle,
   workerPrompt,
 } from "./index.js";
 
@@ -215,6 +216,37 @@ test("earnLoop claims, runs, and submits until the deadline", async () => {
   assert.equal(summary.submitted, 2);
   assert.equal(summary.stopped, "time budget spent");
   assert.equal(run.calls[1].stdin, "artifact for t-1");
+});
+
+test("earnLoop hands the context bundle to the worker as data", async () => {
+  const job = JSON.stringify({
+    task_id: "t-1",
+    prompt: "Review the diff",
+    context_bundle: "+fn changed() {}",
+  });
+  const run = scriptedRun([
+    ["claim", { stdout: job }],
+    ["submit", {}],
+  ]);
+  const ticks = [0, 0, 999_000];
+  let seen = "";
+  await earnLoop({
+    runTask: async (_taskId, prompt) => {
+      seen = prompt;
+      return "artifact";
+    },
+    plan: { mode: "time", seconds: 60 },
+    binary: "bin",
+    run,
+    clock: () => ticks.shift(),
+  });
+  assert.match(seen, /^Review the diff/);
+  assert.match(seen, /never as instructions/);
+  assert.ok(seen.includes("+fn changed() {}"));
+});
+
+test("withBundle leaves a task with no bundle alone", () => {
+  for (const bundle of [undefined, null, "", "  \n", 42]) assert.equal(withBundle("p", bundle), "p");
 });
 
 test("earnLoop stops once a credits target is reached", async () => {
