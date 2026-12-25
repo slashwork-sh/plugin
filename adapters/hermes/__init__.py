@@ -215,10 +215,25 @@ def worker_prompt(task_id, prompt, bundle=""):
     )
 
 
+# Hermes's statuses for a delegation that did not finish.
+_FAILED_STATUSES = {"error", "failed", "failure", "timeout", "interrupted"}
+
+
+def _failed(entry):
+    return bool(entry.get("error")) or (
+        str(entry.get("status") or "").strip().lower() in _FAILED_STATUSES
+    )
+
+
 def result_text(result):
     """Extract the artifact text from a ``delegate_task`` result. A single
     delegation returns ``{"results": [{"status", "summary", "output"}], ...}``
-    as a JSON string; older shapes and bare strings are handled too."""
+    as a JSON string; older shapes and bare strings are handled too.
+
+    ``None`` means there is no artifact. A failed run is one of those: its text
+    is this machine's error and paths, which must not go to the requester."""
+    if result is None:
+        return None
     if isinstance(result, str):
         try:
             parsed = json.loads(result)
@@ -226,10 +241,14 @@ def result_text(result):
             return result
         return result_text(parsed)
     if isinstance(result, dict):
+        if _failed(result):
+            return None
         results = result.get("results")
         if isinstance(results, list) and results:
             first = results[0]
             if isinstance(first, dict):
+                if _failed(first):
+                    return None
                 for key in ("output", "summary", "result", "text"):
                     value = first.get(key)
                     if isinstance(value, str) and value.strip():
@@ -238,6 +257,7 @@ def result_text(result):
             value = result.get(key)
             if isinstance(value, str):
                 return value
+        return None
     return str(result)
 
 
@@ -272,7 +292,8 @@ def core_credits(binary=None, runner=subprocess.run):
 def earn_loop(run_task, plan, binary=None, runner=subprocess.run, clock=time.monotonic):
     """Claim, run, and submit until the goal is met.
 
-    ``run_task(prompt)`` runs one task locally and returns the artifact text;
+    ``run_task(prompt)`` runs one task locally and returns the artifact text, or
+    ``None`` when the run produced none, in which case nothing is submitted;
     the harness supplies it. Every exit is a normal stop: the deadline passes,
     the credits target is reached, or a claim comes back empty because the queue
     stayed quiet. Returns a summary dict for the caller to report."""
@@ -310,9 +331,12 @@ def earn_loop(run_task, plan, binary=None, runner=subprocess.run, clock=time.mon
 
         artifact = run_task(worker_prompt(task_id, job.get("prompt", ""), job.get("context_bundle")))
         tasks += 1
-        code, _, _ = run_core(["submit", task_id], binary=binary, stdin=artifact, runner=runner)
-        if code == 0:
-            submitted += 1
+        if artifact and artifact.strip():
+            code, _, _ = run_core(
+                ["submit", task_id], binary=binary, stdin=artifact, runner=runner
+            )
+            if code == 0:
+                submitted += 1
 
         if target is not None:
             current = core_credits(binary, runner)

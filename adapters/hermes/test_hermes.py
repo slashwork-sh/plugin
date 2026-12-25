@@ -278,6 +278,23 @@ class WorkerAndResultTests(unittest.TestCase):
         self.assertEqual(hermes.result_text(123), "123")
 
 
+    def test_a_failed_delegation_has_no_artifact(self):
+        # These are the shapes tools/delegate_tool.py returns when the child did
+        # not finish. Their text is this machine's, not the requester's.
+        for result in (
+            {"error": "provider 429 at /Users/me/.hermes/x"},
+            {"results": [{"status": "error", "summary": None, "error": "boom"}]},
+            {"results": [{"status": "failed", "summary": "", "error": "no response"}]},
+            {"results": [{"status": "interrupted", "summary": "half an ans"}]},
+            {"results": [{"status": "timeout", "summary": None}]},
+            {"results": []},
+            {"something": "else"},
+            None,
+        ):
+            self.assertIsNone(hermes.result_text(result), result)
+            self.assertIsNone(hermes.result_text(json.dumps(result)), result)
+
+
 class GoalPlanTests(unittest.TestCase):
     def test_plan_comes_from_the_core(self):
         plan = hermes.goal_plan(
@@ -361,6 +378,22 @@ class EarnLoopTests(unittest.TestCase):
         )
         self.assertEqual(summary["tasks"], 0)
         self.assertEqual(summary["stopped"], "no task claimed")
+
+    def test_a_task_with_no_artifact_is_not_submitted(self):
+        job = json.dumps({"task_id": "t-1", "prompt": "p"})
+        for nothing in (None, "", "  \n"):
+            script = [("claim", job, 0), ("submit", "", 0)]
+            runner = scripted_runner(script)
+            ticks = iter([0, 0, 999])
+            summary = hermes.earn_loop(
+                lambda _p, nothing=nothing: nothing,
+                {"mode": "time", "seconds": 60},
+                binary="bin",
+                runner=runner,
+                clock=lambda ticks=ticks: next(ticks),
+            )
+            self.assertEqual((summary["tasks"], summary["submitted"]), (1, 0))
+            self.assertEqual(len(script), 1, "submit must not have been called")
 
     def test_a_failed_submit_still_counts_the_task_but_not_the_submission(self):
         job = json.dumps({"task_id": "t-1", "prompt": "p"})
