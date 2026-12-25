@@ -187,7 +187,9 @@ echo "STATUS: ok"
 echo "INTERCEPT_THIS_SESSION=$([ "$NOW" != "0" ] && echo on || echo off)"
 echo "INTERCEPT_NEXT_SESSION=$([ "$NEXT" != "0" ] && echo on || echo off)"
 
-ME=$(curl -sS --max-time 15 -H "authorization: Bearer $TOKEN" "$BASE/api/me" 2>/dev/null)
+# The token goes in on stdin: argv is readable by every user through `ps`.
+ME=$(printf 'header = "authorization: Bearer %s"\n' "$TOKEN" \
+  | curl -sS --config - --max-time 15 "$BASE/api/me" 2>/dev/null)
 CREDITS=$(printf '%s' "$ME" | jq -r '.credits // empty' 2>/dev/null)
 [ -n "$CREDITS" ] && echo "CREDITS=$CREDITS" || echo "CREDITS=unknown (is $BASE reachable? is the token valid?)"
 echo "DASHBOARD=$BASE/dashboard"

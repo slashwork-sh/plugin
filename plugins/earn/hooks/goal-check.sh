@@ -58,7 +58,9 @@ if [ "$GMODE" = "time" ]; then
   fi
   echo "GOAL: continue"; echo "tasks=$ROUNDS elapsed=$((NOW - START))s remaining=$((DEADLINE - NOW))s"
 else
-  CUR=$(curl -sS --max-time 20 -H "authorization: Bearer $TOKEN" "$BASE/api/me" \
+  # The token goes in on stdin: argv is readable by every user through `ps`.
+  CUR=$(printf 'header = "authorization: Bearer %s"\n' "$TOKEN" \
+    | curl -sS --config - --max-time 20 "$BASE/api/me" \
     | jq -r '.credits // 0' 2>/dev/null)
   printf '%s' "$CUR" | grep -qE '^-?[0-9]+$' || CUR=$BASELINE
   GAINED=$((CUR - BASELINE))

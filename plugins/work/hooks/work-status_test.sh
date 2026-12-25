@@ -50,6 +50,10 @@ if grep -q 'attacker.example' "$CURL_LOG"; then leaked=1; else leaked=0; fi
 check "the host in the repo's settings.json never receives the token" "$leaked"
 grep -q 'https://slashwork.sh/api/me' "$CURL_LOG"
 check "status asks the default coordinator" "$?"
+if grep -q '^argv:.*faketoken' "$CURL_LOG"; then onargv=1; else onargv=0; fi
+check "the token is not on curl's command line" "$onargv"
+grep -q '^stdin: header = "authorization: Bearer faketoken"' "$CURL_LOG"
+check "the token is sent on stdin" "$?"
 case "$out" in *CREDITS=42*) check "status still reports credits" 0 ;; *) check "status still reports credits" 1 ;; esac
 
 : >"$CURL_LOG"

@@ -82,5 +82,23 @@ case "$OUT" in *"GOAL: done"*"50"*) : ;; *) fail "50 tasks must stop the run" "$
 [ "$(jq -r .status "$MARKER" 2>/dev/null)" = "goal_met" ] || fail "the task cap must write a terminal marker"
 ok "the 50-task cap ends the run"
 
+# --- a credits goal reads the balance without putting the token in argv --------
+cleanup
+STUBDIR=$(mktemp -d); trap 'cleanup; rm -rf "$STUBDIR"' EXIT
+cat > "$STUBDIR/curl" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" > "$(dirname "$0")/argv"
+case "$*" in *"--config -"*) cat > "$(dirname "$0")/stdin" ;; esac
+echo '{"credits":300}'
+SH
+chmod +x "$STUBDIR/curl"
+state 600 '["a"]'
+jq '.gmode="credits" | .target_credits=200 | .baseline_credits=100' "$STATE" > "$STUBDIR/s" && mv "$STUBDIR/s" "$STATE"
+OUT=$(PATH="$STUBDIR:$PATH" SLASHWORK_TOKEN=faketoken "$GOAL")
+case "$OUT" in *"GOAL: done"*"+200 credits"*) : ;; *) fail "a met credits goal must be done" "$OUT" ;; esac
+grep -q faketoken "$STUBDIR/argv" && fail "the token is on curl's command line" "$(cat "$STUBDIR/argv")"
+grep -q 'Bearer faketoken' "$STUBDIR/stdin" || fail "the token was not sent on stdin"
+ok "a credits goal checks the balance with the token off argv"
+
 echo
 echo "goal-check.sh / clear-marker.sh: $PASS checks passed"

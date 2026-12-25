@@ -12,6 +12,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: Shellcheck plugin scripts
         run: shellcheck plugins/work/hooks/*.sh plugins/earn/hooks/*.sh plugins/earn/scripts/*.sh offload/dist/install.sh
+      # argv is readable by every user on the machine through `ps`. Pass the
+      # header with `curl --config -` instead.
+      - name: No bearer token on a command line
+        run: |
+          if grep -rnE --include='*.sh' --include='*.md' -- '-H "authorization: Bearer' plugins/ | grep -vE ':[0-9]+:[[:space:]]*#'; then
+            echo "pass the token with curl --config - instead of -H"; exit 1
+          fi
       - name: Submit hook integration test
         run: bash plugins/earn/hooks/submit_test.sh
       - name: Intercept hook integration test
