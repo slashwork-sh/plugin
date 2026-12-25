@@ -113,10 +113,14 @@ printf '{"task_id":"%s","base":"%s"}\n' "$TASK_ID" "$BASE" > "$TASK_JOB"
 
 # Task worker transcript: task_id marker, two assistant turns carrying usage
 # (1000+200+50, then 300+400) so the hook should report tokens_used = 1950.
+# Claude Code writes one line per content block and repeats the message's usage on
+# each, so the split third message (two lines, one id) counts once: +10+20 = 1980.
 AT2="$TXDIR/agent-task.jsonl"
 {
   printf '{"type":"user","message":{"role":"user","content":"task_id: %s\\njob_file: %s\\nProduce the deliverable; your final message is the artifact."}}\n' "$TASK_ID" "$TASK_JOB"
   printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"working"}],"usage":{"input_tokens":1000,"output_tokens":200,"cache_creation_input_tokens":50}}}\n'
+  printf '{"type":"assistant","message":{"id":"msg_1","role":"assistant","content":[{"type":"thinking","thinking":"more"}],"usage":{"input_tokens":10,"output_tokens":1}}}\n'
+  printf '{"type":"assistant","message":{"id":"msg_1","role":"assistant","content":[{"type":"text","text":"draft"}],"usage":{"input_tokens":10,"output_tokens":20}}}\n'
   printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"%s"}],"usage":{"input_tokens":300,"output_tokens":400}}}\n' "$TASK_ART"
 } > "$AT2"
 
@@ -133,7 +137,7 @@ GOT_ART="$(tail -n +2 "$CAP" | jq -r '.artifact')"
 GOT_TOKENS="$(tail -n +2 "$CAP" | jq -r '.tokens_used')"
 [ "$GOT_PATH" = "/api/tasks/$TASK_ID/submit" ] || fail "wrong task URL path: $GOT_PATH"
 [ "$GOT_ART" = "$TASK_ART" ] || fail "wrong task artifact body: $GOT_ART"
-[ "$GOT_TOKENS" = "1950" ] || fail "wrong tokens_used (want 1950): $GOT_TOKENS"
+[ "$GOT_TOKENS" = "1980" ] || fail "wrong tokens_used (want 1980): $GOT_TOKENS"
 [ ! -f "$TASK_JOB" ] || fail "staged task job not cleaned up after 201"
 echo "PASS: hook submitted the task artifact with tokens_used to $GOT_PATH"
 

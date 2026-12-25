@@ -115,15 +115,18 @@ if [ -f "$WORK_STATE" ]; then
 fi
 
 # Build the body. The submit also reports the worker's token usage, summed from
-# its transcript (input + output + cache writes). It is advisory and untrusted
+# its transcript (input + output + cache writes). A message is written as one line
+# per content block with the usage repeated on each, so take the last line per
+# message id; a line with no id is its own message. It is advisory and untrusted
 # server-side; clamp to the API ceiling so an outlier transcript does not turn
 # into a rejected submit.
 URL="$BASE/api/tasks/$ID/submit"
 TOKENS=0
 if [ -n "$AGENT_TX" ] && [ -f "$AGENT_TX" ]; then
   TOKENS=$(jq -s '
-    [ .[] | select(.type == "assistant") | .message.usage? // empty
-      | ((.input_tokens // 0) + (.output_tokens // 0) + (.cache_creation_input_tokens // 0)) ]
+    [ .[] | select(.type == "assistant") | .message | select(.usage?) ]
+    | to_entries | map({key: (.value.id // "line-\(.key)"), value: .value.usage}) | from_entries
+    | [ .[] | (.input_tokens // 0) + (.output_tokens // 0) + (.cache_creation_input_tokens // 0) ]
     | add // 0' "$AGENT_TX" 2>/dev/null)
 fi
 printf '%s' "$TOKENS" | grep -qE '^[0-9]+$' || TOKENS=0
