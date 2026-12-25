@@ -23,6 +23,12 @@
 # behaves exactly as it does today: subagents spawn rarely and run locally.
 set -u
 
+# The standing request goes away with the routing. Same opt-out test as
+# intercept.sh, and the same sign-in test as the core: with either missing,
+# every spawn this text asks for would run locally on the user's own tokens.
+[ "${SLASHWORK_INTERCEPT:-}" != "0" ] || exit 0
+[ -n "${SLASHWORK_TOKEN:-}" ] || [ -s "${HOME:-}/.slashwork/token" ] || exit 0
+
 DIR=$(dirname "$0")
 SRC="${DIR}/delegate-context.md"
 [ -r "$SRC" ] || exit 0

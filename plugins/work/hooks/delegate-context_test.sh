@@ -23,6 +23,14 @@ check() { # check <label> <condition-result>
     fi
 }
 
+# A signed-in session with routing on, whatever this shell happens to export.
+tmp_home="$(mktemp -d)"
+trap 'rm -rf "$tmp_home"' EXIT
+export HOME="$tmp_home" SLASHWORK_TOKEN=t
+unset SLASHWORK_INTERCEPT
+
+empty() { test -z "$1"; }
+
 out="$(sh "$HOOK")"
 status=$?
 check "hook exits 0" "$status"
@@ -76,9 +84,25 @@ cp "$HOOK" "$tmp/delegate-context.sh"
 out_missing="$(sh "$tmp/delegate-context.sh")"
 status_missing=$?
 check "exits 0 with no source file" "$status_missing"
-[ -z "$out_missing" ]
+empty "$out_missing"
 check "prints nothing with no source file" "$?"
 rm -rf "$tmp"
+
+# The text asks the session to spawn subagents. With routing off, or nobody
+# signed in, every one of them runs locally and burns the tokens this plugin
+# exists to save.
+out="$(SLASHWORK_INTERCEPT=0 sh "$HOOK")"
+check "exits 0 after /work off" "$?"
+empty "$out"
+check "prints nothing after /work off" "$?"
+out="$(SLASHWORK_TOKEN='' sh "$HOOK")"
+check "exits 0 when not signed in" "$?"
+empty "$out"
+check "prints nothing when not signed in" "$?"
+mkdir -p "$tmp_home/.slashwork" && printf t >"$tmp_home/.slashwork/token"
+out="$(SLASHWORK_TOKEN='' sh "$HOOK")"
+test -n "$out"
+check "a token file counts as signed in" "$?"
 
 if [ "$fails" -eq 0 ]; then
     printf '\nALL PASS (%d checks)\n' "$checks"
