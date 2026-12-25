@@ -39,6 +39,8 @@ set -uo pipefail
 
 say()  { printf '%s\n' "$*"; }
 fail() { printf 'SANDBOX: %s\n' "$*" >&2; exit 1; }
+# How a leg tells --loop that the token was rejected.
+RC_AUTH=3
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SETTINGS="$HERE/settings.json"
@@ -369,7 +371,10 @@ if [ "$MODE" = "loop" ]; then
     if sbx ls -q 2>/dev/null | grep -qx "$NAME"; then
       fail "could not remove '$NAME' before leg $leg; refusing to reuse a box a task may have altered"
     fi
-    SLASHWORK_LOOP_LEG=1 "$0" --earn "$GOAL" || say "SANDBOX: leg $leg ended with status $?"
+    SLASHWORK_LOOP_LEG=1 "$0" --earn "$GOAL"; rc=$?
+    # The next leg would carry the same dead token, so stop instead.
+    [ "$rc" -eq "$RC_AUTH" ] && exit "$rc"
+    [ "$rc" -eq 0 ] || say "SANDBOX: leg $leg ended with status $rc"
     sleep 5
   done
   say "SANDBOX: all $LEGS legs done"
@@ -705,8 +710,8 @@ say ""
 # budget summary, so the session below never returns on its own; without a
 # bound, --loop's first leg is also its last, and a single --earn "for 10m"
 # runs until someone quits it. Two things end a leg: the goal's wall-clock
-# budget plus a grace for the task in flight, and the listener's own
-# budget_spent marker (which can arrive early: a microVM clock that gets
+# budget plus a grace for the task in flight, and the loop's own end-of-run
+# marker (which can arrive early: a microVM clock that gets
 # snapped forward after a stop/resume ends the guest's budget in guest time,
 # not ours). Either way the box is stopped, the session with it, and --loop
 # rebuilds for the next leg.
@@ -730,18 +735,31 @@ LEG_GRACE="${SLASHWORK_LEG_GRACE_SECS:-15}"
 # context deadline exceeded") and both loop legs ended in seconds. So the
 # watchdog is the background half: it waits for the cap or the marker, then
 # stops the box, which ends the foreground session.
+#
+# Every marker the loop stops on ends the leg, not just budget_spent: goal_met
+# comes from goal-check.sh, auth_failed and error from the listener. The session
+# idles after all of them, so missing one holds the box until LEG_CAP, which is
+# a full day for a credits goal. The match is on the JSON field, because sbx can
+# print its own chrome and a bare "error" would match that.
+leg_status() {
+  sbx exec "$NAME" sh -c 'cat /tmp/slashwork-earn-*.json' 2>/dev/null \
+    | sed -nE 's/.*"status":"(budget_spent|goal_met|auth_failed|error)".*/\1/p' | tail -n1
+}
+LEG_END=$(mktemp) || fail "could not create a temp file"
 leg_watchdog() {
-  local start; start=$(date +%s)
+  local start status; start=$(date +%s)
   while :; do
     sleep "$LEG_POLL"
     if [ $(( $(date +%s) - start )) -ge "$LEG_CAP" ]; then
       say "SANDBOX: leg cap reached (${LEG_CAP}s); stopping the box"
       break
     fi
-    if sbx exec "$NAME" sh -c 'grep -qs budget_spent /tmp/slashwork-earn-*.json' 2>/dev/null; then
+    status=$(leg_status)
+    if [ -n "$status" ]; then
+      printf '%s' "$status" > "$LEG_END"
       # The summary turn needs a moment to print before the box goes away.
       sleep "$LEG_GRACE"
-      say "SANDBOX: budget spent inside the box; stopping it"
+      say "SANDBOX: the run is over inside the box ($status); stopping it"
       break
     fi
   done
@@ -768,6 +786,11 @@ fi
 kill "$WATCHDOG_PID" 2>/dev/null
 wait "$WATCHDOG_PID" 2>/dev/null
 sbx stop "$NAME" >/dev/null 2>&1
+LEG_RESULT=$(cat "$LEG_END" 2>/dev/null); rm -f "$LEG_END"
 say "SANDBOX: leg ended"
+if [ "$LEG_RESULT" = "auth_failed" ]; then
+  printf 'SANDBOX: %s\n' "slashwork rejected the token at ~/.slashwork/token. Run /earn init --reauth, or delete that file and re-run to sign in again." >&2
+  exit "$RC_AUTH"
+fi
 [ "${SLASHWORK_LOOP_LEG:-0}" = "1" ] \
   || say "SANDBOX: to keep earning around the clock: screen -S earner $0 --loop 25 8h"

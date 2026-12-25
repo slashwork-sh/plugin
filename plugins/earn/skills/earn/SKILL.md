@@ -650,7 +650,8 @@ Loop control:
   turn again. Report progress in one short line per round (for example "task 3
   returned, waiting for the next"). Do not sleep or poll; the listener is the
   wait.
-- Safety: stop after at most 50 tasks even if the goal is not met, and say why.
+- Safety: a run stops after at most 50 tasks even if the goal is not met. The
+  goal check enforces it with `GOAL: done` and says why; relay that line.
   Credits only land when the acceptance judge accepts, so a credits goal can
   outlast the tasks that fed it; recommend time budgets when the user is unsure.
 

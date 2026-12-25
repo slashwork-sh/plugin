@@ -64,5 +64,23 @@ ok "a failed submit is reported once, then its marker and staged job are dropped
 case "$OUT" in *"GOAL: continue"*) ok "a failed submit does not stop the loop" ;;
   *) fail "continue after failure" "$OUT" ;; esac
 
+# --- a finished goal leaves a terminal marker for the sandbox watchdog --------
+# Claude Code stays interactive after the summary, so the marker is the only
+# thing that tells sandbox.sh the leg is over. Without it the box idles to its
+# full time cap.
+cleanup; state 600 '[]'; "$GOAL" >/dev/null
+[ -f "$MARKER" ] && fail "a continuing goal must not write a terminal marker" "$(cat "$MARKER")"
+cleanup; state -60 '["a"]'; "$GOAL" >/dev/null
+[ "$(jq -r .status "$MARKER" 2>/dev/null)" = "goal_met" ] || fail "a finished goal must write a goal_met marker"
+ok "a finished goal writes a goal_met marker, a continuing one does not"
+
+# --- the 50-task stop is enforced here, not left to the model -----------------
+cleanup; state 600 "$(jq -nc '[range(49)|tostring]')"; OUT=$("$GOAL")
+case "$OUT" in *"GOAL: continue"*) : ;; *) fail "49 tasks must continue" "$OUT" ;; esac
+cleanup; state 600 "$(jq -nc '[range(50)|tostring]')"; OUT=$("$GOAL")
+case "$OUT" in *"GOAL: done"*"50"*) : ;; *) fail "50 tasks must stop the run" "$OUT" ;; esac
+[ "$(jq -r .status "$MARKER" 2>/dev/null)" = "goal_met" ] || fail "the task cap must write a terminal marker"
+ok "the 50-task cap ends the run"
+
 echo
 echo "goal-check.sh / clear-marker.sh: $PASS checks passed"

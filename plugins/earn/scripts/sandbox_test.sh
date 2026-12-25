@@ -76,6 +76,8 @@ SH
 #   STUB_TOKEN_IN_BOX=1  the box already holds a token
 #   STUB_SETUP_TOKEN=1   `claude setup-token` inside the box prints a token
 #   STUB_CURL_NOAUTH=1   the coordinator's sign-in start returns nothing
+#   STUB_MARKER=status   the session leaves this listener/goal marker, then stays
+#                        open, as Claude Code does, until the box is stopped
 #   STUB_FAIL="a b"      subcommands to exit 1 on
 #   STUB_FAIL_MATCH=s    exit 1 when the whole argv contains s
 cat > "$STUB/sbx" <<'SH'
@@ -164,13 +166,24 @@ case "$1" in
     exit 0 ;;
 
   create) touch "$EXISTS"; rm -f "$TMP_STATE/removed"; exit 0 ;;
-  stop)   exit 0 ;;
+  stop)   touch "$TMP_STATE/stopped"; exit 0 ;;
   rm)     rm -f "$EXISTS"; touch "$TMP_STATE/removed"; exit 0 ;;
   cp)     exit 0 ;;
   run)    exit 0 ;;
 
   exec)
     case "$*" in
+      *'rm -f /tmp/slashwork-earn-'*) rm -f "$TMP_STATE/earn-marker.json" ;;
+      *'/tmp/slashwork-earn-'*)
+        # The watchdog's read, run for real against this case's own marker.
+        cmd="${!#}"; sh -c "${cmd//\/tmp\/slashwork-earn-/$TMP_STATE/earn-}"; exit $? ;;
+      *'claude --dangerously-skip-permissions'*)
+        if [ -n "${STUB_MARKER:-}" ]; then
+          rm -f "$TMP_STATE/stopped"
+          printf '{"status":"%s"}\n' "$STUB_MARKER" > "$TMP_STATE/earn-marker.json"
+          for _ in $(seq 1 300); do [ -f "$TMP_STATE/stopped" ] && exit 0; sleep 0.1; done
+          echo "stub: nothing stopped the box"
+        fi ;;
       *'printf %s "$HOME"'*) printf '%s' "${STUB_SB_HOME-/home/agent}" ;;
       *'command -v jq'*)     [ "${STUB_TOOLS:-1}" = "1" ] || exit 1 ;;
       *'plugin list'*)       [ "${STUB_PLUGIN:-0}" = "1" ] || exit 1 ;;
@@ -678,6 +691,20 @@ check "--loop creates a fresh box for each leg" \
   "$([ "$(printf '%s\n' "$LOGGED" | grep -c '^create --name test-earner')" -ge 2 ] && echo 0 || echo 1)" "$LOGGED"
 check "--loop reports when all legs are done" "$(has "$OUT" "all 2 legs done")" "$OUT"
 check "--loop needs a leg count" "$([ "$(rc_of --loop 8h)" = "1" ] && echo 0 || echo 1)" ""
+
+# ------------------------------------------------ 12: a leg ends when the run does
+# Claude Code stays interactive after the summary, so only the marker says the
+# run is over. Anything but budget_spent used to idle the box to the time cap.
+for st in budget_spent goal_met auth_failed error; do
+  OUT=$(STUB_EXISTS=1 STUB_MARKER="$st" run_case --earn 200cr)
+  check "a $st marker ends the leg" "$(hasnt "$OUT" "nothing stopped the box")" "$OUT"
+  check "a $st marker is named when the leg ends" "$(has "$OUT" "$st")" "$OUT"
+done
+# Every later leg would hold the same dead token, so --loop stops and says so.
+OUT=$(STUB_EXISTS=0 STUB_MARKER=auth_failed run_case --loop 3 30m); LOGGED=$(cat "$LOG")
+check "--loop stops on a rejected token" \
+  "$(is "$(printf '%s\n' "$LOGGED" | grep -c '^create --name test-earner')" 1)" "$LOGGED"
+check "--loop names the way to replace the token" "$(has "$OUT" "/earn init --reauth")" "$OUT"
 
 # ------------------------------------------------------- 10: the harness itself
 check "hasnt fails on empty input" "$(is "$(hasnt "" anything)" 1)" ""
