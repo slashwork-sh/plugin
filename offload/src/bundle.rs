@@ -47,6 +47,12 @@ pub const INLINE_FILE_MAX_BYTES: usize = 16 * 1024;
 /// this only bounds how much is read to do it.
 const NAMED_DIFF_MAX_BYTES: usize = 1024 * 1024;
 
+/// How much untracked content is read before giving up on the bundle. Past this
+/// most of the change would be trimmed away and the review of the rest would
+/// stand in for the whole, and a generated tree of thousands of files must not
+/// be read to the end to find that out.
+const UNTRACKED_READ_MAX_BYTES: usize = 4 * BUNDLE_MAX_BYTES;
+
 /// How many paths a notice spells out before it only counts the rest.
 const NOTICE_MAX_PATHS: usize = 50;
 
@@ -180,6 +186,63 @@ fn is_ignored(root: &Path, rel: &str) -> bool {
         .map_or(true, |out| out.status.code() != Some(1))
 }
 
+/// Files that exist only in the working tree, minus the ones git ignores and
+/// the ones that hold credentials.
+fn untracked_files(root: &Path) -> Vec<String> {
+    // `-z`, because git quotes and escapes a non-ASCII name otherwise, and the
+    // quoted form is not a path that exists.
+    let mut args = vec![
+        "ls-files",
+        "-z",
+        "--others",
+        "--exclude-standard",
+        "--",
+        ".",
+    ];
+    args.extend_from_slice(DIFF_EXCLUDES);
+    git_out(root, &args)
+        .unwrap_or_default()
+        .split('\0')
+        .filter(|rel| !rel.is_empty() && !is_credential_file(rel))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Whether an untracked path is a regular file small enough to inline. Does not
+/// follow a symlink.
+fn is_inlinable(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.len() <= INLINE_FILE_MAX_BYTES as u64)
+}
+
+/// Whether [`material_diff`] would find anything, without collecting it.
+fn has_material(root: &Path) -> bool {
+    // `--quiet` exits 1 on a difference, and above that when there is no HEAD.
+    let differs = |revs: &[&str]| {
+        Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["diff", "--quiet"])
+            .args(revs)
+            .args(["--", "."])
+            .args(DIFF_EXCLUDES)
+            .output()
+            .ok()
+            .and_then(|out| out.status.code())
+    };
+    match differs(&["HEAD"]) {
+        Some(0) => {}
+        code => return code == Some(1),
+    }
+    untracked_files(root)
+        .iter()
+        .any(|rel| is_inlinable(&root.join(rel)))
+        || ["origin/main", "origin/master"].iter().any(|base| {
+            git_out(root, &["merge-base", "HEAD", base])
+                .is_some_and(|mb| differs(&[mb.trim(), "HEAD"]) == Some(1))
+        })
+}
+
 /// Unified diffs for the files that exist only in the working tree.
 ///
 /// `git diff HEAD` reports tracked changes only, so a task that just ADDS
@@ -196,39 +259,27 @@ fn is_ignored(root: &Path, rel: &str) -> bool {
 ///
 /// Returns the diff and the paths it had to skip, so the bundle can say what is
 /// missing instead of passing for the whole change. Credential files are left
-/// out of both.
+/// out of both. Reading stops once the diff is past
+/// [`UNTRACKED_READ_MAX_BYTES`], which the caller has to treat as too much.
 fn untracked_diff(root: &Path) -> (String, Vec<String>) {
-    // `-z`, because git quotes and escapes a non-ASCII name otherwise, and the
-    // quoted form is not a path that exists.
-    let mut args = vec![
-        "ls-files",
-        "-z",
-        "--others",
-        "--exclude-standard",
-        "--",
-        ".",
-    ];
-    args.extend_from_slice(DIFF_EXCLUDES);
     let mut out = String::new();
     let mut skipped = Vec::new();
-    let Some(list) = git_out(root, &args) else {
-        return (out, skipped);
-    };
-    for rel in list.split('\0').filter(|l| !l.is_empty()) {
-        if is_credential_file(rel) {
+    for rel in &untracked_files(root) {
+        let path = root.join(rel);
+        // A nested repository is listed as a directory. Not a file, not ours.
+        if rel.ends_with('/') {
             continue;
         }
-        let path = root.join(rel);
-        let content = match path.symlink_metadata() {
-            // A nested repository is listed as a directory. Not a file, not ours.
-            Ok(meta) if meta.is_dir() => continue,
-            Ok(meta) if meta.is_file() && meta.len() <= INLINE_FILE_MAX_BYTES as u64 => {
-                std::fs::read_to_string(&path).ok()
-            }
-            _ => None,
+        if out.len() > UNTRACKED_READ_MAX_BYTES {
+            break;
+        }
+        let content = if is_inlinable(&path) {
+            std::fs::read_to_string(&path).ok()
+        } else {
+            None
         };
         let Some(content) = content else {
-            skipped.push(rel.to_string());
+            skipped.push(rel.clone());
             continue;
         };
         let _ = write!(
@@ -262,6 +313,8 @@ struct Material {
     diff: String,
     /// Untracked files that are part of the change and not in `diff`.
     skipped: Vec<String>,
+    /// `diff` stops partway through the untracked files; there are too many.
+    cut_short: bool,
     /// The merge base when `diff` is the branch's, `None` for uncommitted work.
     branch_base: Option<String>,
 }
@@ -275,11 +328,13 @@ fn material_diff(root: &Path) -> Option<Material> {
     args.extend_from_slice(DIFF_EXCLUDES);
     let mut working = git_out(root, &args)?;
     let (untracked, skipped) = untracked_diff(root);
+    let cut_short = untracked.len() > UNTRACKED_READ_MAX_BYTES;
     working.push_str(&untracked);
     if !working.trim().is_empty() {
         return Some(Material {
             diff: working,
             skipped,
+            cut_short,
             branch_base: None,
         });
     }
@@ -295,6 +350,7 @@ fn material_diff(root: &Path) -> Option<Material> {
             return Some(Material {
                 diff: branch,
                 skipped,
+                cut_short,
                 branch_base: Some(mb),
             });
         }
@@ -477,11 +533,10 @@ fn trim_diff(diff: &str, budget: usize) -> (String, Vec<String>) {
         header.trim_start_matches("diff --git ").to_owned()
     }
 
-    fn omission_notice(paths: &[String]) -> String {
+    fn omission_notice<'a>(paths: impl Iterator<Item = &'a str>, count: usize) -> String {
         format!(
-            "\n=== {} files omitted to fit the size limit: {} ===\n",
-            paths.len(),
-            list_paths(paths.iter().map(String::as_str), paths.len())
+            "\n=== {count} files omitted to fit the size limit: {} ===\n",
+            list_paths(paths, count)
         )
     }
 
@@ -527,22 +582,26 @@ fn trim_diff(diff: &str, budget: usize) -> (String, Vec<String>) {
     // Keeping one more section costs bytes but shortens the notice, so
     // feasibility is not monotone. Walk down from "keep everything" and take
     // the first fit: the most whole files that can be kept.
+    let mut dropped_idx = std::collections::BTreeSet::new();
     for keep in (1..=by_size.len()).rev() {
-        let Some(&used) = smallest_k.get(keep) else {
+        if let Some(&(i, _)) = by_size.get(keep) {
+            dropped_idx.insert(i);
+        }
+        let used = preamble.len() + smallest_k.get(keep).copied().unwrap_or(usize::MAX / 2);
+        if used > budget {
             continue;
+        }
+        let dropped = || {
+            dropped_idx
+                .iter()
+                .filter_map(|&i| paths.get(i).map(String::as_str))
         };
-        let mut dropped_idx: Vec<usize> = by_size.iter().skip(keep).map(|&(i, _)| i).collect();
-        dropped_idx.sort_unstable();
-        let dropped: Vec<String> = dropped_idx
-            .iter()
-            .filter_map(|&i| paths.get(i).cloned())
-            .collect();
-        let notice = if dropped.is_empty() {
+        let notice = if dropped_idx.is_empty() {
             String::new()
         } else {
-            omission_notice(&dropped)
+            omission_notice(dropped(), dropped_idx.len())
         };
-        let total = preamble.len() + used + notice.len();
+        let total = used + notice.len();
         if total > budget {
             continue;
         }
@@ -556,7 +615,7 @@ fn trim_diff(diff: &str, budget: usize) -> (String, Vec<String>) {
             }
         }
         out.push_str(&notice);
-        return (out, dropped);
+        return (out, dropped().map(str::to_owned).collect());
     }
     (String::new(), paths)
 }
@@ -640,10 +699,10 @@ pub fn bundle_review(prompt: &str, cwd: &Path) -> BundleOutcome {
     }
     // The consent check comes after the shape checks, not before, so a repo
     // that has not opted in can still be told that this spawn would have
-    // routed. Collecting the material to prove it costs a git call, so it
+    // routed. Proving there is material costs a few git calls, so it
     // happens only for a spawn that has already passed every other gate.
     let opted_in = root.join(BUNDLE_MARKER).exists();
-    if !opted_in && material_diff(&root).is_none() {
+    if !opted_in && !has_material(&root) {
         return BundleOutcome::NotEligible;
     }
     if !opted_in {
@@ -672,6 +731,14 @@ pub fn bundle_review(prompt: &str, cwd: &Path) -> BundleOutcome {
         if let Some(rev) = unmatched_revision(prompt, &root, material.branch_base.as_deref()) {
             return BundleOutcome::Declined {
                 reason: format!("the prompt names {rev}, which is not the diff at hand"),
+            };
+        }
+        if material.cut_short {
+            return BundleOutcome::Declined {
+                reason: format!(
+                    "untracked files are far over the {}KB cap",
+                    BUNDLE_MAX_BYTES / 1024
+                ),
             };
         }
         (material.diff, material.skipped)
@@ -1370,6 +1437,59 @@ mod tests {
         for named in [format!("Review {first}"), format!("Review {second}")] {
             declined(bundle_review(&named, dir.path()));
         }
+    }
+
+    /// The un-opted-in answer comes from a cheaper check than the bundle does, so
+    /// hold the two to the same answer.
+    #[test]
+    fn the_cheap_material_check_agrees_with_the_real_one() {
+        let agree = |dir: &Path, want: bool| {
+            assert_eq!(has_material(dir), want);
+            assert_eq!(material_diff(dir).is_some(), want);
+        };
+        let dir = repo();
+        let p = dir.path();
+        agree(p, false);
+        fs::write(p.join("Cargo.lock"), "x\n").unwrap();
+        fs::write(p.join(".env"), "x\n").unwrap();
+        fs::write(p.join("huge.txt"), "x\n".repeat(INLINE_FILE_MAX_BYTES)).unwrap();
+        agree(p, false);
+        fs::write(p.join("new.rs"), "x\n").unwrap();
+        agree(p, true);
+        fs::remove_file(p.join("new.rs")).unwrap();
+        fs::write(p.join("src.rs"), "changed\n").unwrap();
+        agree(p, true);
+        let base = head(p);
+        git(p, &["update-ref", "refs/remotes/origin/main", &base]);
+        git(p, &["commit", "-qam", "work"]);
+        agree(p, true);
+        git(p, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        agree(p, false);
+    }
+
+    /// A generated tree used to be read whole. A review of the fraction that fits
+    /// would stand in for a review of all of it, so it runs locally.
+    #[test]
+    fn a_large_untracked_tree_declines_without_being_read_whole() {
+        let dir = repo();
+        opt_in(dir.path());
+        fs::create_dir(dir.path().join("gen")).unwrap();
+        for i in 0..1500 {
+            fs::write(dir.path().join(format!("gen/f{i}.txt")), "x".repeat(400)).unwrap();
+        }
+        let material = material_diff(dir.path()).unwrap();
+        assert!(material.diff.len() < UNTRACKED_READ_MAX_BYTES + 2 * INLINE_FILE_MAX_BYTES);
+        let reason = declined(bundle_review(REVIEW_PROMPT, dir.path()));
+        assert!(reason.contains("untracked"), "reason: {reason}");
+    }
+
+    #[test]
+    fn a_long_omission_notice_counts_what_it_does_not_name() {
+        let diff = big_diff(400, 1024, "x");
+        let (out, dropped) = trim_diff(&diff, BUNDLE_MAX_BYTES);
+        assert!(out.len() <= BUNDLE_MAX_BYTES, "len {}", out.len());
+        let unnamed = dropped.len() - NOTICE_MAX_PATHS;
+        assert!(out.ends_with(&format!(" and {unnamed} more ===\n")));
     }
 
     #[test]
