@@ -85,6 +85,57 @@ vercheck "major beats minor"            no  offload-v1.0.0   offload-v0.99.0
 # pin rather than trust it.
 vercheck "garbage marker restores pin"  yes "not-a-version"  offload-v0.4.0
 
+# A network that drops packets must not hold the session. The hook has 60s for
+# two downloads, and a failure is remembered so the next session does not wait
+# all over again. Runs the real script against a stub curl, in a scratch HOME.
+sbx_dir="$(mktemp -d)"
+trap 'rm -rf "$sbx_dir"' EXIT
+mkdir -p "$sbx_dir/bin" "$sbx_dir/home"
+cat >"$sbx_dir/bin/curl" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$CURL_LOG"
+exit 28
+SH
+chmod +x "$sbx_dir/bin/curl"
+log="$sbx_dir/curl.log"
+: >"$log"
+run_hook() {
+    HOME="$sbx_dir/home" CURL_LOG="$log" PATH="$sbx_dir/bin:$PATH" \
+        sh "$DIR/install-core.sh" >/dev/null 2>&1
+}
+calls() { grep -c . "$log"; }
+expect() { # expect <label> <want> <got>
+    checks=$((checks + 1))
+    if [ "$2" = "$3" ]; then
+        printf 'PASS: %s\n' "$1"
+    else
+        printf 'FAIL: %s (want %s, got %s)\n' "$1" "$2" "$3"
+        fails=$((fails + 1))
+    fi
+}
+
+run_hook
+expect "a failed download still exits 0" 0 "$?"
+expect "the download was tried" 1 "$(calls)"
+expect "every download has both timeouts" "$(calls)" \
+    "$(grep -c -- '--connect-timeout [0-9]* --max-time [0-9]*' "$log")"
+# Both downloads at their limit have to fit the 60s plugin.json gives the hook.
+max=$(sed -n 's/.*--max-time \([0-9]*\).*/\1/p' "$DIR/install-core.sh" | head -n1)
+expect "two downloads fit inside the hook's 60s" yes "$([ "${max:-60}" -lt 30 ] && echo yes || echo no)"
+run_hook
+expect "the next session does not wait again" 1 "$(calls)"
+# An hour later, or for a different version, it tries again.
+stamp="$sbx_dir/home/.slashwork/bin/.last-failure"
+printf '%s %s\n' "$VERSION" "$(($(date +%s) - 3601))" >"$stamp"
+run_hook
+expect "it retries after an hour" 2 "$(calls)"
+printf 'offload-v0.0.1 %s\n' "$(date +%s)" >"$stamp"
+run_hook
+expect "a new pin is not held back by an old failure" 3 "$(calls)"
+printf 'garbage\n' >"$stamp"
+run_hook
+expect "an unreadable stamp does not block the install" 4 "$(calls)"
+
 if [ "$fails" -eq 0 ]; then
     printf '\nALL PASS (%d checks)\n' "$checks"
     exit 0

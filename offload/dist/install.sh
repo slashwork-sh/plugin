@@ -145,11 +145,11 @@ install() {
     trap 'rm -rf "$tmp"' EXIT
 
     log "downloading $VERSION for $target"
-    curl -fsSL -o "$tmp/$asset" "$base/$asset" || {
+    curl -fsSL --connect-timeout 10 --max-time 300 -o "$tmp/$asset" "$base/$asset" || {
         log "download failed: $base/$asset"
         return 1
     }
-    curl -fsSL -o "$tmp/$checksum" "$base/$checksum" || {
+    curl -fsSL --connect-timeout 10 --max-time 60 -o "$tmp/$checksum" "$base/$checksum" || {
         log "checksum download failed: $base/$checksum"
         return 1
     }
