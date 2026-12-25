@@ -262,6 +262,23 @@ pub fn secret_key_reason(text: &str) -> Option<&'static str> {
     SECRET_KEYS.is_match(text).then_some("secret-shaped token")
 }
 
+/// What an earner's artifact must never carry: key families only, the same
+/// expression as `SECRET_SHAPE` in plugins/earn/hooks/submit.sh.
+///
+/// Narrower than [`SECRET_KEYS`] on purpose. That one also refuses any long
+/// alphanumeric run, which costs a routing decision nothing, but a finished
+/// review that quotes a commit hash is paid work and has to go through.
+const ARTIFACT_SECRET_SHAPE: &str = r"(sk-[A-Za-z0-9]{20,}|sk-(proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|sk_(live|test)_|rk_live_|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_|glpat-|AKIA[0-9A-Z]{12}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|-----BEGIN [A-Z ]*PRIVATE KEY|xox[baprs]-[A-Za-z0-9-]{10,}|sw_[A-Za-z0-9_-]{30,}|sk-ant-[A-Za-z0-9_-]{20,})";
+
+static ARTIFACT_SECRET: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(ARTIFACT_SECRET_SHAPE).unwrap());
+
+/// Whether an artifact about to be submitted carries a credential.
+#[must_use]
+pub fn artifact_carries_credential(artifact: &str) -> bool {
+    ARTIFACT_SECRET.is_match(artifact)
+}
+
 /// Classify a subagent prompt into a routing decision. See the module docs for
 /// the invariant: unsure means local.
 #[must_use]
@@ -328,7 +345,10 @@ pub fn classify(prompt: &str) -> Decision {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify, secret_key_reason, Class, Decision, BUNDLE_CAP_BYTES};
+    use super::{
+        artifact_carries_credential, classify, secret_key_reason, Class, Decision,
+        ARTIFACT_SECRET_SHAPE, BUNDLE_CAP_BYTES,
+    };
 
     // Assert a prompt routes to a specific class.
     fn assert_routes(prompt: &str, class: Class) {
@@ -642,6 +662,25 @@ mod tests {
                 fakes.iter().any(|f| re.is_match(f)),
                 "submit.sh refuses {family}, which has no fake here"
             );
+        }
+    }
+
+    #[test]
+    fn both_submit_paths_scan_an_artifact_with_the_same_expression() {
+        let hook = include_str!("../../plugins/earn/hooks/submit.sh");
+        assert!(hook.contains(&format!("SECRET_SHAPE='{ARTIFACT_SECRET_SHAPE}'")));
+        for fake in fake_credentials() {
+            assert!(artifact_carries_credential(&fake), "missed: {fake}");
+        }
+    }
+
+    #[test]
+    fn ordinary_review_text_is_not_a_credential() {
+        for text in [
+            "Commit 0123456789abcdef0123456789abcdef01234567 drops the password check.",
+            "Set SLASHWORK_TOKEN and api_key before calling it; see src/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o.rs",
+        ] {
+            assert!(!artifact_carries_credential(text), "refused: {text}");
         }
     }
 
