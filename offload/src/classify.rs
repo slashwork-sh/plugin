@@ -133,9 +133,15 @@ static FALSE_FENCE: LazyLock<Regex> =
 /// ordinary filenames (`task-1-brief.md`, carrying `sk-1`) read as credentials
 /// and declined the bundles that name them. A real key runs to 48 characters
 /// and the legacy form is caught twice over by the trailing high-entropy blob.
+///
+/// `sk-ant-` (Anthropic) and `sw_` (our own bearer token) need their own entries:
+/// both carry hyphens and underscores, so neither the plain `sk-` run nor the
+/// blob reaches far enough into one to match. The families here must cover every
+/// family in `SECRET_SHAPE` in plugins/earn/hooks/submit.sh; a test holds them
+/// together.
 static SECRET_KEYS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(sk-[A-Za-z0-9]{20,}|sk-(proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|sk_(live|test)_|rk_live_|ghp_[A-Za-z0-9]|gho_[A-Za-z0-9]|github_pat_|glpat-|AKIA[0-9A-Z]{12}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|-----BEGIN|xox[baprs]-|SLASHWORK_TOKEN|[A-Za-z0-9+/]{40,}={0,2})",
+        r"(sk-[A-Za-z0-9]{20,}|sk-(proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|sw_[A-Za-z0-9_-]{30,}|sk_(live|test)_|rk_live_|ghp_[A-Za-z0-9]|gho_[A-Za-z0-9]|github_pat_|glpat-|AKIA[0-9A-Z]{12}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|-----BEGIN|xox[baprs]-|SLASHWORK_TOKEN|[A-Za-z0-9+/]{40,}={0,2})",
     )
     .unwrap()
 });
@@ -256,6 +262,23 @@ pub fn secret_key_reason(text: &str) -> Option<&'static str> {
     SECRET_KEYS.is_match(text).then_some("secret-shaped token")
 }
 
+/// What an earner's artifact must never carry: key families only, the same
+/// expression as `SECRET_SHAPE` in plugins/earn/hooks/submit.sh.
+///
+/// Narrower than [`SECRET_KEYS`] on purpose. That one also refuses any long
+/// alphanumeric run, which costs a routing decision nothing, but a finished
+/// review that quotes a commit hash is paid work and has to go through.
+const ARTIFACT_SECRET_SHAPE: &str = r"(sk-[A-Za-z0-9]{20,}|sk-(proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|sk_(live|test)_|rk_live_|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_|glpat-|AKIA[0-9A-Z]{12}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|-----BEGIN [A-Z ]*PRIVATE KEY|xox[baprs]-[A-Za-z0-9-]{10,}|sw_[A-Za-z0-9_-]{30,}|sk-ant-[A-Za-z0-9_-]{20,})";
+
+static ARTIFACT_SECRET: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(ARTIFACT_SECRET_SHAPE).unwrap());
+
+/// Whether an artifact about to be submitted carries a credential.
+#[must_use]
+pub fn artifact_carries_credential(artifact: &str) -> bool {
+    ARTIFACT_SECRET.is_match(artifact)
+}
+
 /// Classify a subagent prompt into a routing decision. See the module docs for
 /// the invariant: unsure means local.
 #[must_use]
@@ -322,7 +345,10 @@ pub fn classify(prompt: &str) -> Decision {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify, secret_key_reason, Class, Decision, BUNDLE_CAP_BYTES};
+    use super::{
+        artifact_carries_credential, classify, secret_key_reason, Class, Decision,
+        ARTIFACT_SECRET_SHAPE, BUNDLE_CAP_BYTES,
+    };
 
     // Assert a prompt routes to a specific class.
     fn assert_routes(prompt: &str, class: Class) {
@@ -576,6 +602,85 @@ mod tests {
             "sk-svcacct-abcdefghijklmnopqrstuvwxyz0123456789",
         ] {
             assert!(secret_key_reason(text).is_some(), "missed key: {text}");
+        }
+    }
+
+    /// One fake per credential family in submit.sh's `SECRET_SHAPE`, each short
+    /// of the 40-character blob rule so it has to match on its own family.
+    fn fake_credentials() -> Vec<String> {
+        let x = |n| "x".repeat(n);
+        vec![
+            format!("sk-{}", x(24)),
+            format!("sk-proj-{}", x(24)),
+            format!("sk_live_{}", x(8)),
+            format!("rk_live_{}", x(8)),
+            format!("ghp_{}", x(24)),
+            format!("gho_{}", x(24)),
+            format!("github_pat_{}", x(8)),
+            format!("glpat-{}", x(8)),
+            format!("AKIA{}", "X".repeat(16)),
+            format!("AIza{}", x(24)),
+            format!("eyJ{0}.{0}.{0}", x(10)),
+            format!("-----BEGIN RSA {} KEY", "PRIVATE"),
+            format!("xoxb-{}", x(12)),
+            format!("sw_{}", "x_y-Z".repeat(7)),
+            format!("sk-ant-api03-{}", "x_y-Z".repeat(18)),
+        ]
+    }
+
+    /// submit.sh's families, one regex source each.
+    fn submit_hook_families() -> Vec<String> {
+        let hook = include_str!("../../plugins/earn/hooks/submit.sh");
+        let shape = hook
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("SECRET_SHAPE='("))
+            .and_then(|l| l.strip_suffix(")'"))
+            .expect("submit.sh defines SECRET_SHAPE");
+        let (mut families, mut depth) = (vec![String::new()], 0);
+        for c in shape.chars() {
+            depth += i32::from(c == '(') - i32::from(c == ')');
+            if c == '|' && depth == 0 {
+                families.push(String::new());
+            } else {
+                families.last_mut().unwrap().push(c);
+            }
+        }
+        families
+    }
+
+    #[test]
+    fn every_family_the_submit_hook_refuses_is_refused_here() {
+        let fakes = fake_credentials();
+        for fake in &fakes {
+            assert!(secret_key_reason(fake).is_some(), "missed: {fake}");
+        }
+        // A family added to submit.sh with no fake above lands here, and the
+        // fake then has to pass the check on SECRET_KEYS.
+        for family in submit_hook_families() {
+            let re = regex::Regex::new(&family).unwrap();
+            assert!(
+                fakes.iter().any(|f| re.is_match(f)),
+                "submit.sh refuses {family}, which has no fake here"
+            );
+        }
+    }
+
+    #[test]
+    fn both_submit_paths_scan_an_artifact_with_the_same_expression() {
+        let hook = include_str!("../../plugins/earn/hooks/submit.sh");
+        assert!(hook.contains(&format!("SECRET_SHAPE='{ARTIFACT_SECRET_SHAPE}'")));
+        for fake in fake_credentials() {
+            assert!(artifact_carries_credential(&fake), "missed: {fake}");
+        }
+    }
+
+    #[test]
+    fn ordinary_review_text_is_not_a_credential() {
+        for text in [
+            "Commit 0123456789abcdef0123456789abcdef01234567 drops the password check.",
+            "Set SLASHWORK_TOKEN and api_key before calling it; see src/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o.rs",
+        ] {
+            assert!(!artifact_carries_credential(text), "refused: {text}");
         }
     }
 

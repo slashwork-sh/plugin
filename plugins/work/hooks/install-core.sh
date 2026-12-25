@@ -16,6 +16,8 @@ VERSION="offload-v0.6.5"
 REPO="slashwork-sh/plugin"
 BIN_DIR="${HOME}/.slashwork/bin"
 MARKER="${BIN_DIR}/.version"
+FAILED="${BIN_DIR}/.last-failure"
+RETRY_SECS=3600
 
 log() { printf 'slashwork-offload install: %s\n' "$1" >&2; }
 
@@ -107,6 +109,26 @@ sha256_of() {
     fi
 }
 
+# A download that failed is not retried for RETRY_SECS, so a network that blocks
+# GitHub costs one slow session start an hour and not every one. Keyed on the
+# version, so a new pin tries at once. Anything unreadable means "try".
+failed_recently() {
+    read -r failed_version failed_at <"$FAILED" 2>/dev/null || return 1
+    [ "$failed_version" = "$VERSION" ] || return 1
+    case "$failed_at" in '' | 0* | *[!0-9]*) return 1 ;; esac
+    age=$(($(date +%s) - failed_at))
+    [ "$age" -ge 0 ] && [ "$age" -lt "$RETRY_SECS" ]
+}
+
+# Two of these run per install, and plugin.json kills the hook at 60s.
+fetch() { # fetch <url> <file>
+    curl -fsSL --connect-timeout 5 --max-time 25 -o "$2" "$1" || {
+        log "download failed: $1"
+        mkdir -p "$BIN_DIR" && printf '%s %s\n' "$VERSION" "$(date +%s)" >"$FAILED"
+        return 1
+    }
+}
+
 install() {
     command -v curl >/dev/null 2>&1 || { log "curl not found"; return 1; }
     command -v tar >/dev/null 2>&1 || { log "tar not found"; return 1; }
@@ -127,6 +149,10 @@ install() {
         fi
     fi
 
+    if [ -f "$FAILED" ] && failed_recently; then
+        return 0
+    fi
+
     # The archive is slashwork-offload-<target>.tar.gz; its checksum ships as a
     # sibling named slashwork-offload-<target>.sha256 (the archive stem plus
     # .sha256, NOT <archive>.tar.gz.sha256), matching taiki-e's `checksum: sha256`.
@@ -136,14 +162,8 @@ install() {
     tmp=$(mktemp -d) || return 1
     trap 'rm -rf "$tmp"' EXIT
 
-    curl -fsSL -o "$tmp/$asset" "$base/$asset" || {
-        log "download failed: $base/$asset"
-        return 1
-    }
-    curl -fsSL -o "$tmp/$checksum" "$base/$checksum" || {
-        log "checksum download failed: $base/$checksum"
-        return 1
-    }
+    fetch "$base/$asset" "$tmp/$asset" || return 1
+    fetch "$base/$checksum" "$tmp/$checksum" || return 1
 
     want=$(cut -d' ' -f1 <"$tmp/$checksum")
     got=$(sha256_of "$tmp/$asset") || { log "no sha256 tool"; return 1; }
@@ -154,6 +174,7 @@ install() {
     mv "$tmp/$bin_file" "$BIN" || return 1
     chmod +x "$BIN"
     printf '%s\n' "$VERSION" >"$MARKER"
+    rm -f "$FAILED"
     log "installed $VERSION -> $BIN"
 }
 

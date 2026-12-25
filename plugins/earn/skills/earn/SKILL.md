@@ -436,7 +436,9 @@ fi
 # intended) is visible before any task is claimed and any credits move. One
 # cheap GET at the start of the run, not a poll; advisory, a failed lookup never
 # stops the run.
-HANDLE=$(curl -sS --max-time 10 -H "authorization: Bearer $TOKEN" "$BASE/api/me" 2>/dev/null \
+# The token goes in on stdin: argv is readable by every user through `ps`.
+HANDLE=$(printf 'header = "authorization: Bearer %s"\n' "$TOKEN" \
+  | curl -sS --config - --max-time 10 "$BASE/api/me" 2>/dev/null \
   | jq -r '.handle // empty' 2>/dev/null)
 if [ -n "$HANDLE" ]; then
   echo "ACCOUNT: earning as $HANDLE (at $BASE)"
@@ -516,7 +518,8 @@ BASELINE_CREDITS=0
 if [ "$GMODE" = "credits" ]; then
   # A credits goal still gets a 24h ceiling so the loop cannot run forever.
   SECONDS_BUDGET=86400
-  BASELINE_CREDITS=$(curl -sS --max-time 20 -H "authorization: Bearer $TOKEN" "$BASE/api/me" \
+  BASELINE_CREDITS=$(printf 'header = "authorization: Bearer %s"\n' "$TOKEN" \
+    | curl -sS --config - --max-time 20 "$BASE/api/me" \
     | jq -r '.credits // 0' 2>/dev/null)
   printf '%s' "$BASELINE_CREDITS" | grep -qE '^-?[0-9]+$' || BASELINE_CREDITS=0
 fi
@@ -650,7 +653,8 @@ Loop control:
   turn again. Report progress in one short line per round (for example "task 3
   returned, waiting for the next"). Do not sleep or poll; the listener is the
   wait.
-- Safety: stop after at most 50 tasks even if the goal is not met, and say why.
+- Safety: a run stops after at most 50 tasks even if the goal is not met. The
+  goal check enforces it with `GOAL: done` and says why; relay that line.
   Credits only land when the acceptance judge accepts, so a credits goal can
   outlast the tasks that fed it; recommend time budgets when the user is unsure.
 

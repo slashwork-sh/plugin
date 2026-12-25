@@ -64,5 +64,41 @@ ok "a failed submit is reported once, then its marker and staged job are dropped
 case "$OUT" in *"GOAL: continue"*) ok "a failed submit does not stop the loop" ;;
   *) fail "continue after failure" "$OUT" ;; esac
 
+# --- a finished goal leaves a terminal marker for the sandbox watchdog --------
+# Claude Code stays interactive after the summary, so the marker is the only
+# thing that tells sandbox.sh the leg is over. Without it the box idles to its
+# full time cap.
+cleanup; state 600 '[]'; "$GOAL" >/dev/null
+[ -f "$MARKER" ] && fail "a continuing goal must not write a terminal marker" "$(cat "$MARKER")"
+cleanup; state -60 '["a"]'; "$GOAL" >/dev/null
+[ "$(jq -r .status "$MARKER" 2>/dev/null)" = "goal_met" ] || fail "a finished goal must write a goal_met marker"
+ok "a finished goal writes a goal_met marker, a continuing one does not"
+
+# --- the 50-task stop is enforced here, not left to the model -----------------
+cleanup; state 600 "$(jq -nc '[range(49)|tostring]')"; OUT=$("$GOAL")
+case "$OUT" in *"GOAL: continue"*) : ;; *) fail "49 tasks must continue" "$OUT" ;; esac
+cleanup; state 600 "$(jq -nc '[range(50)|tostring]')"; OUT=$("$GOAL")
+case "$OUT" in *"GOAL: done"*"50"*) : ;; *) fail "50 tasks must stop the run" "$OUT" ;; esac
+[ "$(jq -r .status "$MARKER" 2>/dev/null)" = "goal_met" ] || fail "the task cap must write a terminal marker"
+ok "the 50-task cap ends the run"
+
+# --- a credits goal reads the balance without putting the token in argv --------
+cleanup
+STUBDIR=$(mktemp -d); trap 'cleanup; rm -rf "$STUBDIR"' EXIT
+cat > "$STUBDIR/curl" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" > "$(dirname "$0")/argv"
+case "$*" in *"--config -"*) cat > "$(dirname "$0")/stdin" ;; esac
+echo '{"credits":300}'
+SH
+chmod +x "$STUBDIR/curl"
+state 600 '["a"]'
+jq '.gmode="credits" | .target_credits=200 | .baseline_credits=100' "$STATE" > "$STUBDIR/s" && mv "$STUBDIR/s" "$STATE"
+OUT=$(PATH="$STUBDIR:$PATH" SLASHWORK_TOKEN=faketoken "$GOAL")
+case "$OUT" in *"GOAL: done"*"+200 credits"*) : ;; *) fail "a met credits goal must be done" "$OUT" ;; esac
+grep -q faketoken "$STUBDIR/argv" && fail "the token is on curl's command line" "$(cat "$STUBDIR/argv")"
+grep -q 'Bearer faketoken' "$STUBDIR/stdin" || fail "the token was not sent on stdin"
+ok "a credits goal checks the balance with the token off argv"
+
 echo
 echo "goal-check.sh / clear-marker.sh: $PASS checks passed"

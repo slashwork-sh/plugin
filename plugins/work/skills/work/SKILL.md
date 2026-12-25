@@ -49,12 +49,13 @@ is exactly `"0"` (and stays inert with no token). `off` writes
 when a session starts, so a change takes effect from the NEXT session in this
 project. Say so whenever you flip it.
 
-Resolution order (same as the earn plugin):
+Resolution order (same as the routing core):
 
 - token: `SLASHWORK_TOKEN` env, then `~/.slashwork/token`, else run
   `/work init`.
-- base_url: `settings.json` `base_url` in the cwd, then `SLASHWORK_BASE_URL`,
-  then `https://slashwork.sh`. Must be https (http only for localhost dev).
+- base_url: `SLASHWORK_BASE_URL`, then `https://slashwork.sh`. Must be https
+  (http only for localhost dev). Never a file in the cwd: `/work` runs inside
+  ordinary project repos, and the bearer token is sent to this host.
 
 ## /work init (one-time setup)
 
@@ -164,10 +165,6 @@ if [ -z "$TOKEN" ] && [ -f "$HOME/.slashwork/token" ]; then
   TOKEN=$(cat "$HOME/.slashwork/token")
 fi
 BASE="${SLASHWORK_BASE_URL:-https://slashwork.sh}"
-if [ -f ./settings.json ]; then
-  SB=$(jq -r '.base_url // empty' ./settings.json 2>/dev/null)
-  [ -n "$SB" ] && BASE="$SB"
-fi
 BASE="${BASE%/}"
 # The credits probe sends the bearer token to BASE, so hold it to the same
 # https rule as every other token-bearing call (http only for localhost dev).
@@ -175,7 +172,7 @@ case "$BASE" in
   https://*) : ;;
   http://localhost|http://localhost:*|http://127.0.0.1|http://127.0.0.1:*) : ;;
   *) echo "STATUS: bad_base"
-     echo "base_url must be https (got '$BASE'); fix settings.json or SLASHWORK_BASE_URL"
+     echo "base_url must be https (got '$BASE'); fix SLASHWORK_BASE_URL"
      exit 1 ;;
 esac
 
@@ -190,7 +187,9 @@ echo "STATUS: ok"
 echo "INTERCEPT_THIS_SESSION=$([ "$NOW" != "0" ] && echo on || echo off)"
 echo "INTERCEPT_NEXT_SESSION=$([ "$NEXT" != "0" ] && echo on || echo off)"
 
-ME=$(curl -sS --max-time 15 -H "authorization: Bearer $TOKEN" "$BASE/api/me" 2>/dev/null)
+# The token goes in on stdin: argv is readable by every user through `ps`.
+ME=$(printf 'header = "authorization: Bearer %s"\n' "$TOKEN" \
+  | curl -sS --config - --max-time 15 "$BASE/api/me" 2>/dev/null)
 CREDITS=$(printf '%s' "$ME" | jq -r '.credits // empty' 2>/dev/null)
 [ -n "$CREDITS" ] && echo "CREDITS=$CREDITS" || echo "CREDITS=unknown (is $BASE reachable? is the token valid?)"
 echo "DASHBOARD=$BASE/dashboard"
@@ -237,7 +236,9 @@ tokens saved and lists the routed tasks). If `INTERCEPT_THIS_SESSION` and
   (or the branch diff against origin), inlines any small files the prompt
   names, rewrites absolute paths to repo-relative ones, and routes the task as
   a review with that bundle, capped at 48KB with lockfiles excluded and the
-  secret scan run on everything that leaves. Creating the file is the consent
+  secret scan run on everything that leaves. Files git ignores, symlinks, and
+  credential files such as `.env` never go, and a prompt that names one runs
+  locally. Creating the file is the consent
   that repo content may reach another user's session; delete it to stop.
 - Interception is on by default once the plugin is installed and a token
   exists; there is nothing to export. Your first routable spawn prints a

@@ -27,18 +27,21 @@
 #   ./sandbox.sh --loop N G N legs of goal G, a fresh box for each leg
 #   ./sandbox.sh --check    preflight only, print what is and is not ready
 #   ./sandbox.sh --lock     drop the setup-only egress rules (github, npm)
-#   ./sandbox.sh --unlock   put them back for a plugin update
+#   ./sandbox.sh --unlock   put them back for a plugin update, and stop there
 #   ./sandbox.sh --shell    attach with prompts on, to look around
 #   ./sandbox.sh --rebuild  destroy and recreate the sandbox from scratch
 #
-# On a fresh box the setup egress is opened for the plugin install and closed
-# again before the earn starts, so --lock is only for a box that was --unlock'd.
+# On a fresh box the setup egress is opened for the plugin install. Every earn
+# checks it is closed before it starts, and closes it if not, so an --unlock or
+# an interrupted first run never carries into an earn.
 # A launcher in an empty folder writes its own settings.json and CLAUDE.md, and
 # a host with no slashwork token or Claude setup-token is signed in on the way.
 set -uo pipefail
 
 say()  { printf '%s\n' "$*"; }
 fail() { printf 'SANDBOX: %s\n' "$*" >&2; exit 1; }
+# How a leg tells --loop that slashwork rejected this host's token.
+RC_AUTH=3
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SETTINGS="$HERE/settings.json"
@@ -369,7 +372,11 @@ if [ "$MODE" = "loop" ]; then
     if sbx ls -q 2>/dev/null | grep -qx "$NAME"; then
       fail "could not remove '$NAME' before leg $leg; refusing to reuse a box a task may have altered"
     fi
-    SLASHWORK_LOOP_LEG=1 "$0" --earn "$GOAL" || say "SANDBOX: leg $leg ended with status $?"
+    SLASHWORK_LOOP_LEG=1 "$0" --earn "$GOAL"; rc=$?
+    # The next leg would carry the same dead token, so stop instead. A leg only
+    # returns this after the host checked its own token; see host_token_status.
+    [ "$rc" -eq "$RC_AUTH" ] && exit "$rc"
+    [ "$rc" -eq 0 ] || say "SANDBOX: leg $leg ended with status $rc"
     sleep 5
   done
   say "SANDBOX: all $LEGS legs done"
@@ -385,26 +392,82 @@ fi
 # config in a scratch directory that contains nothing else. The loop keeps its
 # state in /tmp inside the box and the artifact is the worker's final message,
 # so the copy is all it needs; a task that writes into it writes into a
-# throwaway that is wiped on the next create, which --loop does every leg.
+# throwaway that is wiped on the next earn.
 WS="$HOME/.slashwork/sandbox-ws/$NAME"
-stage_workspace() {
-  if ! { rm -rf "$WS" && mkdir -p "$WS" && chmod 700 "$WS"; }; then
-    fail "could not stage $WS"
-  fi
+# Kept outside the mount, so a task cannot forge it.
+WS_SUM="$HOME/.slashwork/sandbox-ws/.$NAME.sum"
+config_sum() {
+  ( cd "$HERE" && find settings.json CLAUDE.md README.md .claude -type f -exec cksum {} + 2>/dev/null | sort )
+}
+fill_workspace() {
   for f in settings.json CLAUDE.md README.md; do
     [ -f "$HERE/$f" ] && cp "$HERE/$f" "$WS/$f"
   done
   [ -d "$HERE/.claude" ] && cp -R "$HERE/.claude" "$WS/.claude"
+  config_sum > "$WS_SUM"
   # Never the launcher itself, the host token, or anything a task could use to
   # learn where it really is.
   return 0
 }
-if [ "$MODE" != "lock" ] && ! sbx ls -q 2>/dev/null | grep -qx "$NAME"; then
+stage_workspace() {
+  if ! { rm -rf "$WS" && mkdir -p "$WS" && chmod 700 "$WS"; }; then
+    fail "could not stage $WS"
+  fi
+  fill_workspace
+}
+# What sbx says the box is doing, lowercased, or nothing if it cannot be read.
+# The JSON listing first; the plain table's third column (SANDBOX AGENT STATUS)
+# for a host without jq.
+box_status() {
+  local st
+  st=$(sbx ls --json 2>/dev/null \
+    | jq -r --arg n "$NAME" '[.. | objects | select(.name? == $n) | .status? | strings] | first // empty' 2>/dev/null)
+  [ -n "$st" ] || st=$(sbx ls 2>/dev/null | awk -v n="$NAME" '$1 == n { print $3; exit }')
+  printf '%s' "$st" | tr '[:upper:]' '[:lower:]'
+}
+# Stop the box and return 0 only once it is down. The reported status decides,
+# not the exit code of the stop: a box that was already stopped may make the stop
+# fail, and a stop that exits 0 may leave it running. The exit code counts only
+# when no status can be read.
+stop_box() {
+  local rc st i
+  sbx stop "$NAME" >/dev/null 2>&1; rc=$?
+  for i in 1 2 3 4 5; do
+    st=$(box_status)
+    case "$st" in
+      stopped) return 0 ;;
+      "")      return "$rc" ;;
+    esac
+    [ "$i" -eq 5 ] || sleep "${SLASHWORK_PROBE_SLEEP_SECS:-3}"
+  done
+  return 1
+}
+# The same copy into a box that already exists, so a tuned CLAUDE.md is used and
+# anything a task wrote into the old copy is not. The directory is the mount, so
+# it is emptied, never replaced. The box is stopped first: tasks can write here,
+# and a process still running in the box could swap in a symlink between the
+# delete and the copy and have the host write through it. So a box that is not
+# known to be down is refused before anything in the mount is touched.
+refresh_workspace() {
+  stop_box || fail "could not confirm that '$NAME' is stopped, so its copy of the earner config was not
+refreshed and no run was started. Stop it and retry:
+  sbx stop $NAME
+Or './sandbox.sh --rebuild' for a new box."
+  if ! { mkdir -p "$WS" && find "$WS" -mindepth 1 -delete; }; then
+    fail "could not refresh the box's copy of the earner config at $WS"
+  fi
+  [ "$(config_sum)" = "$(cat "$WS_SUM" 2>/dev/null)" ] \
+    || say "SANDBOX: earner config changed since the last run; the box gets the new copy"
+  fill_workspace
+}
+if [ "$MODE" != "lock" ] && [ "$MODE" != "unlock" ] && ! sbx ls -q 2>/dev/null | grep -qx "$NAME"; then
   stage_workspace
   say "SANDBOX: creating '$NAME' (memory=$MEM cpus=$CPUS, workspace=a private copy of $HERE at $WS)"
   sbx create --name "$NAME" --memory "$MEM" --cpus "$CPUS" claude "$WS" \
     || fail "sbx create failed"
   CREATED=1
+elif [ "$MODE" = "earn" ]; then
+  refresh_workspace
 fi
 
 # ------------------------------------------------------------------- policy
@@ -412,6 +475,31 @@ apply_allow() {
   sbx policy allow network --sandbox "$NAME" "$1" >/dev/null 2>&1 \
     || say "SANDBOX: warning, could not allow $1"
 }
+
+# What this box can reach of the setup hosts, as one word: allowed if any of
+# them is, unknown if any answer could not be read, else denied. All of them are
+# asked, because npm and the api host take writes just as github.com does.
+setup_verdict() {
+  local h v out=denied
+  for h in github.com api.github.com raw.githubusercontent.com registry.npmjs.org; do
+    v=$(verdict "$h" "$NAME")
+    case "$v" in
+      allowed) printf allowed; return ;;
+      unknown) out=unknown ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+if [ "$MODE" = "unlock" ]; then
+  sbx ls -q 2>/dev/null | grep -qx "$NAME" \
+    || fail "'$NAME' does not exist, so there is nothing to unlock."
+  apply_allow "$SETUP_HOSTS"
+  say "SANDBOX: setup egress reopened for '$NAME'. Update the plugin with:
+  sbx exec -it $NAME claude plugin update slashwork-earn@slashwork
+SANDBOX: then run './sandbox.sh --lock'. The next earn also closes it before it starts."
+  exit 0
+fi
 
 if [ "$MODE" = "lock" ]; then
   sbx ls -q 2>/dev/null | grep -qx "$NAME" \
@@ -422,9 +510,9 @@ if [ "$MODE" = "lock" ]; then
   # Do not claim a posture we have not read back. The rm can match nothing and
   # still exit 0, and the agent kit adds its own per-sandbox rules on top that
   # this removal never touches, so "locked" was previously a guess.
-  case "$(verdict github.com "$NAME")" in
+  case "$(setup_verdict)" in
     denied)  say "SANDBOX: locked. github.com is denied for '$NAME'." ;;
-    allowed) fail "github.com is still allowed for '$NAME' after the removal.
+    allowed) fail "github or npm is still allowed for '$NAME' after the removal.
 Inspect what is granting it:
   sbx policy ls $NAME --wide" ;;
     *)       say "SANDBOX: warning, could not confirm the lock. Check it yourself:
@@ -437,13 +525,12 @@ fi
 say "SANDBOX: applying egress allowlist"
 apply_allow "$RUN_HOSTS"
 
-# SETUP_HOSTS only on a box that was just built, or when explicitly asked for.
+# SETUP_HOSTS only on a box that was just built; --unlock is the explicit ask.
 # Applying them on every run silently undid --lock: the docs describe a bare
 # ./sandbox.sh as how you attach, so an earner who locked down on Monday had
 # github and npm quietly reopened on Tuesday with nothing on screen to say so.
-if [ -n "${CREATED:-}" ] || [ "$MODE" = "unlock" ]; then
+if [ -n "${CREATED:-}" ]; then
   apply_allow "$SETUP_HOSTS"
-  [ "$MODE" = "unlock" ] && say "SANDBOX: setup egress reopened. Re-run --lock when the update is done."
 else
   say "SANDBOX: leaving setup egress as it is (--unlock reopens it, --lock drops it)"
 fi
@@ -522,18 +609,26 @@ fi
 # posture back the same way --lock does; the rm can match nothing and still
 # exit 0. A box that cannot be locked does not start: the docs say the box is
 # locked, and running open with nothing on screen would make that a lie.
-# --unlock is the one mode that asked for it open, and it stays open there.
-if [ -n "${CREATED:-}" ]; then
+#
+# This is decided by what the box can reach now, never by whether this process
+# created it. A first run that died before this point, or an --unlock, leaves
+# the box open, and the natural next step in both cases is a plain re-run.
+# --shell on an existing box is the exception: prompts are on, and it is how you
+# look at a box you just unlocked.
+if [ -n "${CREATED:-}" ] || { [ "$MODE" != "shell" ] && [ "$(setup_verdict)" != "denied" ]; }; then
   say "SANDBOX: closing the setup-only egress (github, npm)"
   sbx policy rm network --sandbox "$NAME" --resource "$SETUP_HOSTS" >/dev/null 2>&1 \
     || say "SANDBOX: warning, could not remove one or more of: $SETUP_HOSTS"
-  case "$(verdict github.com "$NAME")" in
+  case "$(setup_verdict)" in
     denied)  say "SANDBOX: locked. github.com is denied for '$NAME'." ;;
-    allowed) fail "github.com is still allowed for '$NAME' after closing the setup egress.
+    allowed) fail "github or npm is still allowed for '$NAME' after closing the setup egress.
 Refusing to run the box open. Inspect what is granting it:
   sbx policy ls $NAME --wide" ;;
-    *)       say "SANDBOX: warning, could not confirm the lock. Check it yourself:
-  sbx policy check network --sandbox $NAME github.com" ;;
+    *)       [ "${SLASHWORK_SKIP_POSTURE_CHECK:-0}" = "1" ] || fail "could not confirm that the setup egress is closed for '$NAME'.
+Refusing to run a box that may be open. Check it yourself:
+  sbx policy check network --sandbox $NAME github.com
+then re-run with SLASHWORK_SKIP_POSTURE_CHECK=1 if sbx has changed its output format."
+             say "SANDBOX: warning, could not confirm the lock (SLASHWORK_SKIP_POSTURE_CHECK=1)" ;;
   esac
 fi
 
@@ -551,14 +646,13 @@ own_in_box() { # own_in_box <path inside the box>
 # does not have to re-run /earn init inside the box. It lands outside the shared
 # workspace, so it does not appear in the host folder.
 if [ -f "$HOME/.slashwork/token" ]; then
-  # Present AND readable by the agent; a root-owned leftover must be redone.
-  if ! sbx exec "$NAME" sh -c "[ -r \"$SB_HOME/.slashwork/token\" ]" 2>/dev/null; then
-    say "SANDBOX: copying the slashwork token in"
-    sbx exec "$NAME" sh -c "mkdir -p \"$SB_HOME/.slashwork\"" >/dev/null 2>&1
-    sbx cp "$HOME/.slashwork/token" "$NAME:$SB_HOME/.slashwork/token" >/dev/null 2>&1 \
-      || say "SANDBOX: warning, token copy failed; run /earn init inside the sandbox"
-    own_in_box "$SB_HOME/.slashwork/token"
-  fi
+  # Every time, not only when the box lacks one: the host's may have been
+  # re-issued since, and the box would keep the rejected token until --rebuild.
+  say "SANDBOX: copying the slashwork token in"
+  sbx exec "$NAME" sh -c "mkdir -p \"$SB_HOME/.slashwork\"" >/dev/null 2>&1
+  sbx cp "$HOME/.slashwork/token" "$NAME:$SB_HOME/.slashwork/token" >/dev/null 2>&1 \
+    || say "SANDBOX: warning, token copy failed; run /earn init inside the sandbox"
+  own_in_box "$SB_HOME/.slashwork/token"
 else
   say "SANDBOX: no host token at ~/.slashwork/token; run /earn init inside the sandbox"
 fi
@@ -575,10 +669,29 @@ fi
 # ~/.claude/.credentials.json copied in, which works with no setup but is the
 # same credential your desktop session runs on, so revoking it means logging
 # out everywhere. Say which one was used; the difference matters.
+# A setup-token runs to about 108 characters. Anything much shorter is one that
+# a terminal wrapped and a line-based read cut off: it looks right and fails
+# every request.
+token_ok() { printf '%s' "$1" | grep -qE '^sk-ant-oat01-[A-Za-z0-9_-]{87,}$'; }
+# Read the token out of setup-token's terminal output: drop CRs and escape
+# codes, then join the lines that continue a token which ran to the line's end.
+read_setup_token() {
+  LC_ALL=C tr -d '\r' < "$1" | LC_ALL=C sed -E "s/$(printf '\033')\\[[0-9;?]*[A-Za-z]//g" | LC_ALL=C awk '
+    { gsub(/^[ \t]+|[ \t]+$/, "") }
+    more && /^[A-Za-z0-9_-]+$/ { tok = tok $0; next }
+    { more = 0 }
+    match($0, /sk-ant-oat01-[A-Za-z0-9_-]+/) {
+      tok = substr($0, RSTART, RLENGTH); more = (RSTART + RLENGTH > length($0))
+    }
+    END { print tok }'
+}
+
 CLAUDE_AUTH="none"
 if [ -f "$HOME/.slashwork/claude-token" ]; then
   _tok=$(tr -d '[:space:]' < "$HOME/.slashwork/claude-token")
   if [ -n "$_tok" ]; then
+    token_ok "$_tok" \
+      || say "SANDBOX: warning, the token in ~/.slashwork/claude-token looks cut short. If the box says it is not logged in, delete that file and re-run to get a new one."
     sbx exec "$NAME" sh -c "mkdir -p \"$SB_HOME/.slashwork\"" >/dev/null 2>&1
     sbx cp "$HOME/.slashwork/claude-token" "$NAME:$SB_HOME/.slashwork/claude-token" >/dev/null 2>&1 \
       && own_in_box "$SB_HOME/.slashwork/claude-token" \
@@ -628,13 +741,14 @@ if { [ "$CLAUDE_AUTH" = "none" ] || [ "$CLAUDE_AUTH" = "stale" ]; } && [ "$MODE"
     sbx exec -it "$NAME" sh -c 'claude setup-token 2>&1 | tee /tmp/slashwork-setup-token.out'
     sbx exec "$NAME" sh -c 'cat /tmp/slashwork-setup-token.out 2>/dev/null; rm -f /tmp/slashwork-setup-token.out' > "$_out" 2>/dev/null
   fi
-  _tok=$(grep -oE 'sk-ant-oat01-[A-Za-z0-9_-]{16,}' "$_out" | tail -n1)
+  _tok=$(read_setup_token "$_out")
   rm -f "$_out"
-  if [ -z "$_tok" ] && [ -t 0 ]; then
+  if ! token_ok "$_tok" && [ -t 0 ]; then
     printf 'SANDBOX: could not read the token off that output. Paste it here (input is hidden): '
     IFS= read -rs _tok; echo
+    _tok=$(printf '%s' "$_tok" | tr -d '[:space:]')
   fi
-  if printf '%s' "$_tok" | grep -qE '^sk-ant-oat01-[A-Za-z0-9_-]{16,}$'; then
+  if token_ok "$_tok"; then
     ( umask 077; mkdir -p "$HOME/.slashwork" && printf '%s' "$_tok" > "$HOME/.slashwork/claude-token" ) \
       && say "SANDBOX: wrote ~/.slashwork/claude-token (revoke it at claude.ai to cut the box off)"
     sbx exec "$NAME" sh -c "mkdir -p \"$SB_HOME/.slashwork\"" >/dev/null 2>&1
@@ -642,7 +756,7 @@ if { [ "$CLAUDE_AUTH" = "none" ] || [ "$CLAUDE_AUTH" = "stale" ]; } && [ "$MODE"
       && own_in_box "$SB_HOME/.slashwork/claude-token" \
       && CLAUDE_AUTH="setup-token"
   else
-    say "SANDBOX: no token came out of setup-token"
+    say "SANDBOX: no complete token came out of setup-token"
   fi
   unset _out _tok
 fi
@@ -705,8 +819,8 @@ say ""
 # budget summary, so the session below never returns on its own; without a
 # bound, --loop's first leg is also its last, and a single --earn "for 10m"
 # runs until someone quits it. Two things end a leg: the goal's wall-clock
-# budget plus a grace for the task in flight, and the listener's own
-# budget_spent marker (which can arrive early: a microVM clock that gets
+# budget plus a grace for the task in flight, and the loop's own end-of-run
+# marker (which can arrive early: a microVM clock that gets
 # snapped forward after a stop/resume ends the guest's budget in guest time,
 # not ours). Either way the box is stopped, the session with it, and --loop
 # rebuilds for the next leg.
@@ -730,18 +844,46 @@ LEG_GRACE="${SLASHWORK_LEG_GRACE_SECS:-15}"
 # context deadline exceeded") and both loop legs ended in seconds. So the
 # watchdog is the background half: it waits for the cap or the marker, then
 # stops the box, which ends the foreground session.
+#
+# Every marker the loop stops on ends the leg, not just budget_spent: goal_met
+# comes from goal-check.sh, auth_failed and error from the listener. The session
+# idles after all of them, so missing one holds the box until LEG_CAP, which is
+# a full day for a credits goal. The match is on the JSON field, because sbx can
+# print its own chrome and a bare "error" would match that.
+leg_status() {
+  sbx exec "$NAME" sh -c 'cat /tmp/slashwork-earn-*.json' 2>/dev/null \
+    | sed -nE 's/.*"status":"(budget_spent|goal_met|auth_failed|error)".*/\1/p' | tail -n1
+}
+# An auth_failed marker is only a claim. Tasks can write /tmp inside the box, and
+# the listener writes one on a single stray 401, so the host asks slashwork about
+# its own token before it believes it. Prints the HTTP status, 000 if there was
+# no answer. The token goes in on stdin so it never reaches argv, and only to
+# https or this machine, the same rule the listener has.
+host_token_status() {
+  local code
+  case "$SW_BASE" in
+    https://*|http://localhost|http://localhost:*|http://127.0.0.1|http://127.0.0.1:*) : ;;
+    *) printf 000; return ;;
+  esac
+  code=$(printf 'header = "authorization: Bearer %s"\n' "$(tr -d '[:space:]' 2>/dev/null < "$HOME/.slashwork/token")" \
+    | curl -sS --config - -o /dev/null -w '%{http_code}' --max-time 20 "$SW_BASE/api/me" 2>/dev/null)
+  printf '%s' "${code:-000}"
+}
+LEG_END=$(mktemp) || fail "could not create a temp file"
 leg_watchdog() {
-  local start; start=$(date +%s)
+  local start status; start=$(date +%s)
   while :; do
     sleep "$LEG_POLL"
     if [ $(( $(date +%s) - start )) -ge "$LEG_CAP" ]; then
       say "SANDBOX: leg cap reached (${LEG_CAP}s); stopping the box"
       break
     fi
-    if sbx exec "$NAME" sh -c 'grep -qs budget_spent /tmp/slashwork-earn-*.json' 2>/dev/null; then
+    status=$(leg_status)
+    if [ -n "$status" ]; then
+      printf '%s' "$status" > "$LEG_END"
       # The summary turn needs a moment to print before the box goes away.
       sleep "$LEG_GRACE"
-      say "SANDBOX: budget spent inside the box; stopping it"
+      say "SANDBOX: the run is over inside the box ($status); stopping it"
       break
     fi
   done
@@ -768,6 +910,19 @@ fi
 kill "$WATCHDOG_PID" 2>/dev/null
 wait "$WATCHDOG_PID" 2>/dev/null
 sbx stop "$NAME" >/dev/null 2>&1
+LEG_RESULT=$(cat "$LEG_END" 2>/dev/null); rm -f "$LEG_END"
 say "SANDBOX: leg ended"
+# Only a rejection the host sees itself stops --loop. Anything else is an ordinary
+# leg end, or one task writing a marker could end every leg still to come.
+if [ "$LEG_RESULT" = "auth_failed" ]; then
+  _me=$(host_token_status)
+  case "$_me" in
+    401|403)
+      printf 'SANDBOX: %s\n' "slashwork rejected the token at ~/.slashwork/token. Run /earn init --reauth, or delete that file and re-run to sign in again." >&2
+      exit "$RC_AUTH" ;;
+    200) say "SANDBOX: the box reported a rejected token, but slashwork accepts the one at ~/.slashwork/token; treating this as an ordinary leg end" ;;
+    *)   say "SANDBOX: the box reported a rejected token and this host could not check it (GET $SW_BASE/api/me -> $_me); treating this as an ordinary leg end" ;;
+  esac
+fi
 [ "${SLASHWORK_LOOP_LEG:-0}" = "1" ] \
   || say "SANDBOX: to keep earning around the clock: screen -S earner $0 --loop 25 8h"

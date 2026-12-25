@@ -23,6 +23,16 @@ DEADLINE=$(jq -r .deadline "$STATE")
 TARGET_CREDITS=$(jq -r .target_credits "$STATE")
 BASELINE=$(jq -r .baseline_credits "$STATE")
 ROUNDS=$(jq '.done | length' "$STATE")
+MAX_TASKS=50   # the skill's per-run safety stop
+
+# Print the summary, and leave a marker saying the run is over. In a sandboxed
+# leg the session stays interactive after its summary, so sandbox.sh watches the
+# marker to know when to stop the box; without one it idles to the time cap.
+goal_done() {
+  echo "GOAL: done"; echo "$1"
+  printf '{"status":"goal_met"}\n' > "/tmp/slashwork-earn-$SESSION_ID.json"
+  exit 0
+}
 
 # Surface a failed submit and clean up after it. The SubagentStop hook writes
 # this marker when the artifact POST did not return 201, and it leaves the staged
@@ -39,18 +49,23 @@ if [ -f "$FAIL_MARKER" ]; then
 fi
 
 NOW=$(date +%s)
+if [ "${ROUNDS:-0}" -ge "$MAX_TASKS" ]; then
+  goal_done "stopped at the $MAX_TASKS-task cap after $((NOW - START))s, before the goal was met"
+fi
 if [ "$GMODE" = "time" ]; then
   if [ "$((DEADLINE - NOW))" -le 0 ]; then
-    echo "GOAL: done"; echo "earned window closed: ran $ROUNDS task(s) in $((NOW - START))s"; exit 0
+    goal_done "earned window closed: ran $ROUNDS task(s) in $((NOW - START))s"
   fi
   echo "GOAL: continue"; echo "tasks=$ROUNDS elapsed=$((NOW - START))s remaining=$((DEADLINE - NOW))s"
 else
-  CUR=$(curl -sS --max-time 20 -H "authorization: Bearer $TOKEN" "$BASE/api/me" \
+  # The token goes in on stdin: argv is readable by every user through `ps`.
+  CUR=$(printf 'header = "authorization: Bearer %s"\n' "$TOKEN" \
+    | curl -sS --config - --max-time 20 "$BASE/api/me" \
     | jq -r '.credits // 0' 2>/dev/null)
   printf '%s' "$CUR" | grep -qE '^-?[0-9]+$' || CUR=$BASELINE
   GAINED=$((CUR - BASELINE))
   if [ "$GAINED" -ge "$TARGET_CREDITS" ]; then
-    echo "GOAL: done"; echo "earned +$GAINED credits over $ROUNDS task(s)"; exit 0
+    goal_done "earned +$GAINED credits over $ROUNDS task(s)"
   fi
   echo "GOAL: continue"; echo "tasks=$ROUNDS credits_gained=$GAINED/$TARGET_CREDITS"
 fi

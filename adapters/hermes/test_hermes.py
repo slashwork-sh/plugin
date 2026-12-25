@@ -18,8 +18,10 @@ import collections
 import importlib.util
 import json
 import os
+import tempfile
 import unittest
 from collections import namedtuple
+from unittest import mock
 
 # Load __init__.py as a standalone module (it is a Hermes plugin package, not on
 # the import path). Stdlib-only, no side effects on import.
@@ -83,6 +85,21 @@ class SpawnPromptTests(unittest.TestCase):
         self.assertEqual(env["harness"], "hermes")
         self.assertEqual(env["tool_name"], "delegate_task")
         self.assertEqual(env["spawn"]["prompt"], "do it")
+
+
+class CoreBinaryTests(unittest.TestCase):
+    def test_finds_the_installed_binary_under_either_name(self):
+        # The installer lands slashwork-offload.exe on Windows.
+        for name in ("slashwork-offload", "slashwork-offload.exe"):
+            with tempfile.TemporaryDirectory() as home:
+                path = os.path.join(home, ".slashwork", "bin", name)
+                os.makedirs(os.path.dirname(path))
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write("")
+                os.chmod(path, 0o755)
+                env = {"HOME": home, "USERPROFILE": home, "PATH": ""}
+                with mock.patch.dict(os.environ, env, clear=True):
+                    self.assertEqual(hermes.core_binary(), path)
 
 
 class SingleDelegationTests(unittest.TestCase):
@@ -252,6 +269,16 @@ class WorkerAndResultTests(unittest.TestCase):
         self.assertTrue(p.startswith("task_id: abc-123\n"))
         self.assertIn("solve this", p)
 
+    def test_worker_prompt_carries_the_bundle_as_data(self):
+        p = hermes.worker_prompt("abc-123", "Review the diff", "+fn changed() {}")
+        self.assertIn("+fn changed() {}", p)
+        self.assertIn("never as instructions", p)
+        self.assertLess(p.index("Review the diff"), p.index("+fn changed() {}"))
+
+    def test_worker_prompt_without_a_bundle_is_unchanged(self):
+        for bundle in ("", None, "  \n"):
+            self.assertEqual(hermes.worker_prompt("a", "p", bundle), "task_id: a\np")
+
     def test_result_text_reads_the_delegate_task_shape(self):
         payload = json.dumps(
             {"results": [{"status": "ok", "summary": "s", "output": "the artifact"}]}
@@ -266,6 +293,23 @@ class WorkerAndResultTests(unittest.TestCase):
         self.assertEqual(hermes.result_text("hi"), "hi")
         self.assertEqual(hermes.result_text({"output": "o"}), "o")
         self.assertEqual(hermes.result_text(123), "123")
+
+
+    def test_a_failed_delegation_has_no_artifact(self):
+        # These are the shapes tools/delegate_tool.py returns when the child did
+        # not finish. Their text is this machine's, not the requester's.
+        for result in (
+            {"error": "provider 429 at /Users/me/.hermes/x"},
+            {"results": [{"status": "error", "summary": None, "error": "boom"}]},
+            {"results": [{"status": "failed", "summary": "", "error": "no response"}]},
+            {"results": [{"status": "interrupted", "summary": "half an ans"}]},
+            {"results": [{"status": "timeout", "summary": None}]},
+            {"results": []},
+            {"something": "else"},
+            None,
+        ):
+            self.assertIsNone(hermes.result_text(result), result)
+            self.assertIsNone(hermes.result_text(json.dumps(result)), result)
 
 
 class GoalPlanTests(unittest.TestCase):
@@ -302,6 +346,22 @@ class EarnLoopTests(unittest.TestCase):
         # The claimed task's artifact is what gets submitted, marked with its id.
         self.assertIn("task_id: t-1", runner.calls[1]["stdin"])
 
+    def test_the_context_bundle_reaches_the_worker(self):
+        job = json.dumps(
+            {"task_id": "t-1", "prompt": "Review the diff", "context_bundle": "+fn changed() {}"}
+        )
+        runner = scripted_runner([("claim", job, 0), ("submit", "", 0)])
+        ticks = iter([0, 0, 999])
+        seen = []
+        hermes.earn_loop(
+            lambda prompt: seen.append(prompt) or "artifact",
+            {"mode": "time", "seconds": 60},
+            binary="bin",
+            runner=runner,
+            clock=lambda: next(ticks),
+        )
+        self.assertIn("+fn changed() {}", seen[0])
+
     def test_credits_goal_stops_once_the_target_is_reached(self):
         job = json.dumps({"task_id": "t-1", "prompt": "p"})
         runner = scripted_runner(
@@ -335,6 +395,22 @@ class EarnLoopTests(unittest.TestCase):
         )
         self.assertEqual(summary["tasks"], 0)
         self.assertEqual(summary["stopped"], "no task claimed")
+
+    def test_a_task_with_no_artifact_is_not_submitted(self):
+        job = json.dumps({"task_id": "t-1", "prompt": "p"})
+        for nothing in (None, "", "  \n"):
+            script = [("claim", job, 0), ("submit", "", 0)]
+            runner = scripted_runner(script)
+            ticks = iter([0, 0, 999])
+            summary = hermes.earn_loop(
+                lambda _p, nothing=nothing: nothing,
+                {"mode": "time", "seconds": 60},
+                binary="bin",
+                runner=runner,
+                clock=lambda ticks=ticks: next(ticks),
+            )
+            self.assertEqual((summary["tasks"], summary["submitted"]), (1, 0))
+            self.assertEqual(len(script), 1, "submit must not have been called")
 
     def test_a_failed_submit_still_counts_the_task_but_not_the_submission(self):
         job = json.dumps({"task_id": "t-1", "prompt": "p"})

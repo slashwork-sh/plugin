@@ -20,7 +20,7 @@
 //! Adapters pipe JSON over stdin/stdout and stay thin.
 
 use offload::bundle::{bundle_review, BundleOutcome};
-use offload::classify::{classify, Class, Decision};
+use offload::classify::{artifact_carries_credential, classify, Class, Decision};
 use offload::dispatch::{dispatch, wrap_artifact, RouteOutcome};
 use offload::earn::{
     claim_outcome, credits_balance, login_poll, parse_goal, submit_outcome, ClaimOutcome, Goal,
@@ -682,6 +682,15 @@ fn cmd_submit(rest: &[String]) -> ! {
     if artifact.trim().is_empty() {
         eprintln!("slashwork-offload submit: empty artifact, nothing to submit");
         std::process::exit(EXIT_USAGE);
+    }
+    // The last check before a stranger gets the reply, and the only one on the
+    // harnesses that submit through this binary: a task can talk a worker into
+    // answering with a token, and no rule in a prompt can stop that.
+    if artifact_carries_credential(&artifact) {
+        eprintln!(
+            "slashwork-offload submit: refused, the artifact contains a credential-shaped token; nothing was sent"
+        );
+        std::process::exit(EXIT_FAIL);
     }
 
     let Some(token) = resolve_token() else {

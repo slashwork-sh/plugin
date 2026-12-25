@@ -9,10 +9,14 @@
 // Run:  node --test adapters/openclaw/index.test.js
 
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import {
   assistantText,
   beforeToolCall,
+  coreBinary,
   coreCredits,
   defaultRouter,
   earnLoop,
@@ -23,6 +27,7 @@ import {
   register,
   routeEnvelope,
   runTaskViaSubagent,
+  withBundle,
   workerPrompt,
 } from "./index.js";
 
@@ -48,6 +53,30 @@ function scriptedRun(script) {
   run.calls = calls;
   return run;
 }
+
+test("coreBinary finds the installed binary under either name", () => {
+  // The installer lands slashwork-offload.exe on Windows.
+  const keys = ["HOME", "USERPROFILE", "SLASHWORK_OFFLOAD_BIN"];
+  const saved = keys.map((k) => process.env[k]);
+  for (const name of ["slashwork-offload", "slashwork-offload.exe"]) {
+    const home = mkdtempSync(join(tmpdir(), "slashwork-home-"));
+    try {
+      const path = join(home, ".slashwork", "bin", name);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, "", { mode: 0o755 });
+      delete process.env.SLASHWORK_OFFLOAD_BIN;
+      process.env.HOME = home;
+      process.env.USERPROFILE = home;
+      assert.equal(coreBinary(), path);
+    } finally {
+      keys.forEach((k, i) => {
+        if (saved[i] === undefined) delete process.env[k];
+        else process.env[k] = saved[i];
+      });
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+});
 
 test("routeEnvelope reads the sessions_spawn task parameter", () => {
   const env = routeEnvelope({ task: "do it" });
@@ -215,6 +244,37 @@ test("earnLoop claims, runs, and submits until the deadline", async () => {
   assert.equal(summary.submitted, 2);
   assert.equal(summary.stopped, "time budget spent");
   assert.equal(run.calls[1].stdin, "artifact for t-1");
+});
+
+test("earnLoop hands the context bundle to the worker as data", async () => {
+  const job = JSON.stringify({
+    task_id: "t-1",
+    prompt: "Review the diff",
+    context_bundle: "+fn changed() {}",
+  });
+  const run = scriptedRun([
+    ["claim", { stdout: job }],
+    ["submit", {}],
+  ]);
+  const ticks = [0, 0, 999_000];
+  let seen = "";
+  await earnLoop({
+    runTask: async (_taskId, prompt) => {
+      seen = prompt;
+      return "artifact";
+    },
+    plan: { mode: "time", seconds: 60 },
+    binary: "bin",
+    run,
+    clock: () => ticks.shift(),
+  });
+  assert.match(seen, /^Review the diff/);
+  assert.match(seen, /never as instructions/);
+  assert.ok(seen.includes("+fn changed() {}"));
+});
+
+test("withBundle leaves a task with no bundle alone", () => {
+  for (const bundle of [undefined, null, "", "  \n", 42]) assert.equal(withBundle("p", bundle), "p");
 });
 
 test("earnLoop stops once a credits target is reached", async () => {

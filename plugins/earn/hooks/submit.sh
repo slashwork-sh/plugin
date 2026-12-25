@@ -115,15 +115,18 @@ if [ -f "$WORK_STATE" ]; then
 fi
 
 # Build the body. The submit also reports the worker's token usage, summed from
-# its transcript (input + output + cache writes). It is advisory and untrusted
+# its transcript (input + output + cache writes). A message is written as one line
+# per content block with the usage repeated on each, so take the last line per
+# message id; a line with no id is its own message. It is advisory and untrusted
 # server-side; clamp to the API ceiling so an outlier transcript does not turn
 # into a rejected submit.
 URL="$BASE/api/tasks/$ID/submit"
 TOKENS=0
 if [ -n "$AGENT_TX" ] && [ -f "$AGENT_TX" ]; then
   TOKENS=$(jq -s '
-    [ .[] | select(.type == "assistant") | .message.usage? // empty
-      | ((.input_tokens // 0) + (.output_tokens // 0) + (.cache_creation_input_tokens // 0)) ]
+    [ .[] | select(.type == "assistant") | .message | select(.usage?) ]
+    | to_entries | map({key: (.value.id // "line-\(.key)"), value: .value.usage}) | from_entries
+    | [ .[] | (.input_tokens // 0) + (.output_tokens // 0) + (.cache_creation_input_tokens // 0) ]
     | add // 0' "$AGENT_TX" 2>/dev/null)
 fi
 printf '%s' "$TOKENS" | grep -qE '^[0-9]+$' || TOKENS=0
@@ -145,8 +148,13 @@ printf '%s' "$TOKENS" | grep -qE '^[0-9]+$' || TOKENS=0
 # so the loop reports it, drops the staged job, and carries on; the requester
 # sees an expiry rather than a leak.
 SECRET_SHAPE='(sk-[A-Za-z0-9]{20,}|sk-(proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|sk_(live|test)_|rk_live_|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_|glpat-|AKIA[0-9A-Z]{12}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|-----BEGIN [A-Z ]*PRIVATE KEY|xox[baprs]-[A-Za-z0-9-]{10,}|sw_[A-Za-z0-9_-]{30,}|sk-ant-[A-Za-z0-9_-]{20,})'
-if printf '%s' "$ARTIFACT" | grep -qE "$SECRET_SHAPE"; then
-  echo "slashwork: REFUSING to submit task $ID: the artifact contains a credential-shaped token" >&2
+# Count the matches, never `grep -q` (or >/dev/null, which GNU grep treats the
+# same way): both exit at the first hit, printf takes a SIGPIPE on a large
+# artifact, and pipefail turns "found one" into "found none". Only a clean "no
+# match" (status 1) may pass, so a scan that could not run refuses too.
+SECRET_HITS=$(printf '%s' "$ARTIFACT" | grep -cE -- "$SECRET_SHAPE")
+if [ "$?" -ne 1 ]; then
+  echo "slashwork: REFUSING to submit task $ID: the artifact contains a credential-shaped token (${SECRET_HITS:-?} line(s))" >&2
   FAIL_MARKER="/tmp/slashwork-submit-fail-${SESSION_ID}.json"
   jq -nc --arg id "$ID" '{id:$id, code:"secret", detail:"artifact carried a credential-shaped token and was not sent"}' \
     > "$FAIL_MARKER" 2>/dev/null || true

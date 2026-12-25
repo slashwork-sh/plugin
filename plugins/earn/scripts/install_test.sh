@@ -60,8 +60,8 @@ reset() { rm -rf "$TMP_STATE" "$HOME/slashwork-earner"; mkdir -p "$TMP_STATE"; :
 run()   { reset; sh "$INSTALLER" "$@" 2>&1; }
 rc()    { reset; sh "$INSTALLER" >/dev/null 2>&1; echo $?; }
 check() { if [ "$2" = "0" ]; then printf 'ok   %s\n' "$1"; else printf 'FAIL %s\n     %s\n' "$1" "$3"; FAILED=1; fi; }
-has()   { printf '%s' "$1" | grep -qF -- "$2" && echo 0 || echo 1; }
-hasnt() { [ -n "$1" ] || { echo 1; return; }; printf '%s' "$1" | grep -qF -- "$2" && echo 1 || echo 0; }
+has()   { case "$1" in *"$2"*) echo 0 ;; *) echo 1 ;; esac; }
+hasnt() { [ -n "$1" ] || { echo 1; return; }; case "$1" in *"$2"*) echo 1 ;; *) echo 0 ;; esac; }
 is()    { [ "$1" = "$2" ] && echo 0 || echo 1; }
 
 # ------------------------------------------------------------ the happy path

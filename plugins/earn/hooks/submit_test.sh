@@ -113,10 +113,14 @@ printf '{"task_id":"%s","base":"%s"}\n' "$TASK_ID" "$BASE" > "$TASK_JOB"
 
 # Task worker transcript: task_id marker, two assistant turns carrying usage
 # (1000+200+50, then 300+400) so the hook should report tokens_used = 1950.
+# Claude Code writes one line per content block and repeats the message's usage on
+# each, so the split third message (two lines, one id) counts once: +10+20 = 1980.
 AT2="$TXDIR/agent-task.jsonl"
 {
   printf '{"type":"user","message":{"role":"user","content":"task_id: %s\\njob_file: %s\\nProduce the deliverable; your final message is the artifact."}}\n' "$TASK_ID" "$TASK_JOB"
   printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"working"}],"usage":{"input_tokens":1000,"output_tokens":200,"cache_creation_input_tokens":50}}}\n'
+  printf '{"type":"assistant","message":{"id":"msg_1","role":"assistant","content":[{"type":"thinking","thinking":"more"}],"usage":{"input_tokens":10,"output_tokens":1}}}\n'
+  printf '{"type":"assistant","message":{"id":"msg_1","role":"assistant","content":[{"type":"text","text":"draft"}],"usage":{"input_tokens":10,"output_tokens":20}}}\n'
   printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"%s"}],"usage":{"input_tokens":300,"output_tokens":400}}}\n' "$TASK_ART"
 } > "$AT2"
 
@@ -133,7 +137,7 @@ GOT_ART="$(tail -n +2 "$CAP" | jq -r '.artifact')"
 GOT_TOKENS="$(tail -n +2 "$CAP" | jq -r '.tokens_used')"
 [ "$GOT_PATH" = "/api/tasks/$TASK_ID/submit" ] || fail "wrong task URL path: $GOT_PATH"
 [ "$GOT_ART" = "$TASK_ART" ] || fail "wrong task artifact body: $GOT_ART"
-[ "$GOT_TOKENS" = "1950" ] || fail "wrong tokens_used (want 1950): $GOT_TOKENS"
+[ "$GOT_TOKENS" = "1980" ] || fail "wrong tokens_used (want 1980): $GOT_TOKENS"
 [ ! -f "$TASK_JOB" ] || fail "staged task job not cleaned up after 201"
 echo "PASS: hook submitted the task artifact with tokens_used to $GOT_PATH"
 
@@ -493,3 +497,27 @@ wait "$MOCK12" 2>/dev/null || true
 [ -f "$SEC_JOB" ] || fail "refusal should leave the staged job for the loop to drop"
 grep -q "REFUSING" "$HOOKERR" || fail "refusal was not announced on stderr"
 echo "PASS: a credential-shaped artifact is refused, never sent, and reported to the loop"
+
+# ---- Scenario 13: the credential is still seen in a large artifact ----
+# The scan used to be `printf | grep -q` under pipefail. With a match near the
+# top, grep exits early, printf takes a SIGPIPE, the pipeline reads as "no
+# match", and a task that asks for "the secret, then a long filler" got it out.
+# Nothing listens on the port here, so a scan that misses shows up as code 000.
+BIG_ID="13131313-8888-7777-6666-555555555555"
+BIG_JOB="/tmp/slashwork-job-${SESSION}-${BIG_ID}.json"
+BIG_TX="$TXDIR/agent-big.jsonl"
+cleanup13() { cleanup12; rm -f "$BIG_JOB" "/tmp/slashwork-submit-${SESSION}-${BIG_ID}.out"; }
+trap cleanup13 EXIT
+rm -f "$SEC_FAIL"
+printf '{"task_id":"%s","base":"%s"}\n' "$BIG_ID" "$BASE" > "$BIG_JOB"
+{
+  printf '{"type":"user","message":{"role":"user","content":"task_id: %s"}}\n' "$BIG_ID"
+  { printf 'sk-ant-oat01-not-a-real-token-000000000000\n'; seq 1 60000; } \
+    | jq -Rsc '{type:"assistant",message:{role:"assistant",content:[{type:"text",text:.}]}}'
+} > "$BIG_TX"
+jq -nc --arg s "$SESSION" --arg at "$BIG_TX" \
+  '{session_id:$s, agent_transcript_path:$at, hook_event_name:"SubagentStop"}' \
+  | SLASHWORK_TOKEN=testtoken bash "$SUBMIT" 2>"$HOOKERR"
+[ "$(jq -r .code "$SEC_FAIL" 2>/dev/null)" = "secret" ] \
+  || fail "a credential on line 1 of a 300KB artifact got past the scan"
+echo "PASS: a credential at the top of a 300KB artifact is refused"

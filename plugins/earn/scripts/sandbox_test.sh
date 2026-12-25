@@ -70,12 +70,20 @@ SH
 #   STUB_EXISTS=1        the named sandbox already exists
 #   STUB_GLOBAL_ALLOW=1  the global policy allows the canary (i.e. not deny-all)
 #   STUB_CHECK_GARBAGE=1 `policy check` emits something unparseable
+#   STUB_SB_CHECK_GARBAGE=1  same, but only when asked about the sandbox
 #   STUB_SB_HOME=...     what the in-box $HOME probe returns (default /home/agent)
 #   STUB_TOOLS=0         jq/curl are missing in the box
 #   STUB_PLUGIN=1        the earn plugin is already installed in the box
 #   STUB_TOKEN_IN_BOX=1  the box already holds a token
 #   STUB_SETUP_TOKEN=1   `claude setup-token` inside the box prints a token
 #   STUB_CURL_NOAUTH=1   the coordinator's sign-in start returns nothing
+#   STUB_MARKER=status   the session leaves this listener/goal marker, then stays
+#                        open, as Claude Code does, until the box is stopped
+#   STUB_STOP=fail       `sbx stop` exits 1 and changes nothing
+#   STUB_STOP=noop       `sbx stop` exits 0 and changes nothing
+#   STUB_LS_JSON=0       `sbx ls --json` prints nothing usable
+#   STUB_LS_TABLE=0      neither does the plain `sbx ls` table
+#   STUB_ME=code         what the coordinator answers GET /api/me (default 200)
 #   STUB_FAIL="a b"      subcommands to exit 1 on
 #   STUB_FAIL_MATCH=s    exit 1 when the whole argv contains s
 cat > "$STUB/sbx" <<'SH'
@@ -110,7 +118,14 @@ case "$1" in
   ls)
     [ "${STUB_AUTH:-1}" = "1" ] || { echo "ERROR: Not authenticated to Docker" >&2; exit 1; }
     if [ -f "$EXISTS" ] || { [ "${STUB_EXISTS:-0}" = "1" ] && [ ! -f "$TMP_STATE/removed" ]; }; then
-      echo "test-earner"
+      st=running; [ -f "$TMP_STATE/stopped" ] && st=stopped
+      case "$*" in
+        *-q*)     echo "test-earner" ;;
+        *--json*) [ "${STUB_LS_JSON:-1}" = "1" ] || { echo "unknown flag: --json" >&2; exit 1; }
+                  printf '{"sandboxes":[{"name":"other","status":"stopped"},{"name":"test-earner","agent":"claude","status":"%s"}]}\n' "$st" ;;
+        *)        [ "${STUB_LS_TABLE:-1}" = "1" ] || exit 0
+                  printf 'SANDBOX      AGENT   STATUS   PORTS  WORKSPACE\nother        claude  stopped\ntest-earner  claude  %s\n' "$st" ;;
+      esac
     fi
     exit 0 ;;
 
@@ -146,6 +161,7 @@ case "$1" in
         done
         case "$*" in
           *--sandbox*)
+            if [ "${STUB_SB_CHECK_GARBAGE:-0}" = "1" ]; then echo "ERROR: ?"; exit 0; fi
             if [ -f "$ALLOWED" ] && grep -qxF "$host" "$ALLOWED"; then
               echo '{"allowed":true}'
             else
@@ -164,18 +180,31 @@ case "$1" in
     exit 0 ;;
 
   create) touch "$EXISTS"; rm -f "$TMP_STATE/removed"; exit 0 ;;
-  stop)   exit 0 ;;
+  stop)
+    case "${STUB_STOP:-}" in fail) exit 1 ;; noop) exit 0 ;; esac
+    touch "$TMP_STATE/stopped"; exit 0 ;;
   rm)     rm -f "$EXISTS"; touch "$TMP_STATE/removed"; exit 0 ;;
   cp)     exit 0 ;;
   run)    exit 0 ;;
 
   exec)
     case "$*" in
+      *'rm -f /tmp/slashwork-earn-'*) rm -f "$TMP_STATE/earn-marker.json" ;;
+      *'/tmp/slashwork-earn-'*)
+        # The watchdog's read, run for real against this case's own marker.
+        cmd="${!#}"; sh -c "${cmd//\/tmp\/slashwork-earn-/$TMP_STATE/earn-}"; exit $? ;;
+      *'claude --dangerously-skip-permissions'*)
+        if [ -n "${STUB_MARKER:-}" ]; then
+          rm -f "$TMP_STATE/stopped"
+          printf '{"status":"%s"}\n' "$STUB_MARKER" > "$TMP_STATE/earn-marker.json"
+          for _ in $(seq 1 300); do [ -f "$TMP_STATE/stopped" ] && exit 0; sleep 0.1; done
+          echo "stub: nothing stopped the box"
+        fi ;;
       *'printf %s "$HOME"'*) printf '%s' "${STUB_SB_HOME-/home/agent}" ;;
       *'command -v jq'*)     [ "${STUB_TOOLS:-1}" = "1" ] || exit 1 ;;
       *'plugin list'*)       [ "${STUB_PLUGIN:-0}" = "1" ] || exit 1 ;;
       *'.slashwork/token'*)  [ "${STUB_TOKEN_IN_BOX:-0}" = "1" ] || exit 1 ;;
-      *setup-token*)         [ "${STUB_SETUP_TOKEN:-0}" = "1" ] && echo "Token: sk-ant-oat01-frombox0000000000000000" ;;
+      *setup-token*)         [ "${STUB_SETUP_TOKEN:-0}" = "1" ] && echo "Token: $FAKE_BOX_TOKEN" ;;
     esac
     exit 0 ;;
 esac
@@ -191,6 +220,8 @@ case "$*" in
   *auth/cli/start*)
     [ "${STUB_CURL_NOAUTH:-0}" = "1" ] && exit 0
     echo '{"request_id":"r1","verify_url":"https://slashwork.sh/auth/cli/r1"}' ;;
+  # The header comes in on stdin (`--config -`); without it, nobody is signed in.
+  */api/me*) if grep -q 'authorization: Bearer .'; then printf '%s' "${STUB_ME:-200}"; else printf 401; fi ;;
   *auth/cli/r1/token*) printf '{"token":"tok-from-flow"}\n200' ;;
 esac
 exit 0
@@ -201,10 +232,21 @@ printf '#!/usr/bin/env bash\nexit 0\n' > "$STUB/open"; cp "$STUB/open" "$STUB/xd
 # of $STUB so the default is "no claude on the host" and the real one is never
 # reached (SLASHWORK_CLAUDE_BIN below points at nothing).
 mkdir -p "$TMP/hostclaude"
+# Fakes at a real token's length: a shorter one is what a wrapped line leaves.
+FAKE_HOST_TOKEN="sk-ant-oat01-fromhost$(printf '0%.0s' $(seq 1 87))"
+FAKE_BOX_TOKEN="sk-ant-oat01-frombox$(printf '0%.0s' $(seq 1 88))"
+export FAKE_HOST_TOKEN FAKE_BOX_TOKEN
 cat > "$TMP/hostclaude/claude" <<'SH'
 #!/usr/bin/env bash
 echo "Visit https://claude.ai/oauth/... to approve"
-echo "sk-ant-oat01-fromhost000000000000000000"
+case "${STUB_TOKEN_SHAPE:-plain}" in
+  plain)     echo "$FAKE_HOST_TOKEN" ;;
+  # An 80-column terminal UI: colour codes, CRLF, and the token over two lines.
+  wrapped)   printf '\033[32m%s\033[39m\r\n\033[32m%s\033[39m\r\n\r\nStore this token securely.\r\n' \
+               "${FAKE_HOST_TOKEN:0:80}" "${FAKE_HOST_TOKEN:80}" ;;
+  # A border the launcher cannot join across.
+  truncated) printf '| %s |\n| %s |\n' "${FAKE_HOST_TOKEN:0:76}" "${FAKE_HOST_TOKEN:76}" ;;
+esac
 SH
 chmod +x "$STUB/uname" "$STUB/sbx" "$STUB/curl" "$STUB/open" "$STUB/xdg-open" "$TMP/hostclaude/claude"
 export SLASHWORK_CLAUDE_BIN="$TMP/no-such-claude" SLASHWORK_AUTH_POLL_SECS=0
@@ -246,11 +288,13 @@ check() { # check <description> <condition-result> <detail>
   if [ "$2" = "0" ]; then printf 'ok   %s\n' "$1"
   else printf 'FAIL %s\n     %s\n' "$1" "$3"; FAILED=1; fi
 }
-# `--` so a needle that starts with a dash (`--loop 25 8h`) is a needle, not a flag.
-has()  { printf '%s' "$1" | grep -qF -- "$2" && echo 0 || echo 1; }
+# Matched in the shell, not with `printf | grep -q`: under pipefail an early match
+# makes grep exit first, printf dies of SIGPIPE, and a needle that IS there reads
+# as missing. That failed `has` at random and, worse, let `hasnt` pass.
+has()  { case "$1" in *"$2"*) echo 0 ;; *) echo 1 ;; esac; }
 # Empty input must NOT satisfy a negative assertion: a case that died before
 # producing output would otherwise report ok for every hasnt in the suite.
-hasnt(){ [ -n "$1" ] || { echo 1; return; }; printf '%s' "$1" | grep -qF -- "$2" && echo 1 || echo 0; }
+hasnt(){ [ -n "$1" ] || { echo 1; return; }; case "$1" in *"$2"*) echo 1 ;; *) echo 0 ;; esac; }
 is()   { [ "$1" = "$2" ] && echo 0 || echo 1; }
 # "nothing reached sbx" is legitimately proved by an empty log, so this one must
 # NOT inherit hasnt's empty-input rule. Reads $LOG directly.
@@ -522,8 +566,11 @@ check "tightens the copied token to 600" "$(has "$LOGGED" "chmod 600")" "$LOGGED
 check "hands the copied token to the box user" \
   "$(has "$LOGGED" "exec -u root test-earner sh -c chown")" "$LOGGED"
 
+# A token already in the box may be the dead one that `/earn init --reauth` just
+# replaced on the host, so presence there is no reason to skip the copy.
 OUT=$(STUB_EXISTS=1 STUB_TOKEN_IN_BOX=1 run_case); LOGGED=$(cat "$LOG")
-check "token already in the box: no second copy" "$(hasnt "$LOGGED" ".slashwork/token test-earner")" "$LOGGED"
+check "token already in the box: the host's copy replaces it" \
+  "$(has "$LOGGED" "cp $HOME/.slashwork/token test-earner:/home/agent/.slashwork/token")" "$LOGGED"
 
 OUT=$(STUB_EXISTS=1 STUB_TOKEN_IN_BOX=0 STUB_FAIL=cp run_case)
 check "warns when the token copy fails" "$(has "$OUT" "token copy failed")" "$OUT"
@@ -640,7 +687,7 @@ check "--shell does not run setup-token" "$(hasnt "$LOGGED" "setup-token")" "$LO
 OUT=$(NO_CLAUDE_TOKEN=1 STUB_EXISTS=0 SLASHWORK_CLAUDE_BIN="$TMP/hostclaude/claude" run_case --earn 8h); LOGGED=$(cat "$LOG")
 check "no credential, host claude: runs setup-token on the host" "$(has "$OUT" "setup-token' here")" "$OUT"
 check "no credential, host claude: saves the token on the host" \
-  "$(is "$(cat "$HOME/.slashwork/claude-token" 2>/dev/null)" "sk-ant-oat01-fromhost000000000000000000")" ""
+  "$(is "$(cat "$HOME/.slashwork/claude-token" 2>/dev/null)" "$FAKE_HOST_TOKEN")" ""
 check "no credential, host claude: starts the session with it" \
   "$(has "$LOGGED" "exec -it test-earner sh -c export CLAUDE_CODE_OAUTH_TOKEN")" "$LOGGED"
 check "no credential, host claude: reports setup-token auth" "$(has "$OUT" "Claude auth: setup-token")" "$OUT"
@@ -649,7 +696,7 @@ OUT=$(NO_CLAUDE_TOKEN=1 STUB_EXISTS=0 STUB_SETUP_TOKEN=1 run_case --earn 8h); LO
 check "no credential, no host claude: runs setup-token inside the box" \
   "$(has "$LOGGED" "exec -it test-earner sh -c claude setup-token")" "$LOGGED"
 check "no credential, no host claude: saves the token on the host" \
-  "$(is "$(cat "$HOME/.slashwork/claude-token" 2>/dev/null)" "sk-ant-oat01-frombox0000000000000000")" ""
+  "$(is "$(cat "$HOME/.slashwork/claude-token" 2>/dev/null)" "$FAKE_BOX_TOKEN")" ""
 check "no credential, no host claude: starts the session with it" \
   "$(has "$LOGGED" "dangerously-skip-permissions")" "$LOGGED"
 check "the setup-token output is not left in the box" "$(has "$LOGGED" "rm -f /tmp/slashwork-setup-token.out")" "$LOGGED"
@@ -659,6 +706,18 @@ check "the setup-token output is not left in the box" "$(has "$LOGGED" "rm -f /t
 OUT=$(NO_CLAUDE_TOKEN=1 STUB_EXISTS=0 run_case --earn 8h)
 check "garbage from setup-token saves nothing" "$([ ! -f "$HOME/.slashwork/claude-token" ] && echo 0 || echo 1)" ""
 check "garbage from setup-token still refuses" "$(has "$OUT" "no working Claude credential")" "$OUT"
+
+# A token printed across two lines used to be saved as its first line, and every
+# run after that reported working auth and earned nothing.
+OUT=$(NO_CLAUDE_TOKEN=1 STUB_EXISTS=0 STUB_TOKEN_SHAPE=wrapped SLASHWORK_CLAUDE_BIN="$TMP/hostclaude/claude" run_case --earn 8h)
+check "a line-wrapped setup-token is rejoined" \
+  "$(is "$(cat "$HOME/.slashwork/claude-token" 2>/dev/null)" "$FAKE_HOST_TOKEN")" "$OUT"
+OUT=$(NO_CLAUDE_TOKEN=1 STUB_EXISTS=0 STUB_TOKEN_SHAPE=truncated SLASHWORK_CLAUDE_BIN="$TMP/hostclaude/claude" run_case --earn 8h)
+check "a truncated setup-token is never saved" "$([ ! -f "$HOME/.slashwork/claude-token" ] && echo 0 || echo 1)" "$OUT"
+check "a truncated setup-token refuses the run" "$(has "$OUT" "no working Claude credential")" "$OUT"
+# One saved by an older launcher is still on disk; say what is wrong with it.
+OUT=$(STUB_EXISTS=1 run_case)
+check "a saved token that is too short is called out" "$(has "$OUT" "looks cut short")" "$OUT"
 
 # -------------------------------------------- 11: single command and legs
 # ./sandbox.sh --earn GOAL is the product: one command, prompts off inside,
@@ -677,8 +736,129 @@ check "--loop creates a fresh box for each leg" \
 check "--loop reports when all legs are done" "$(has "$OUT" "all 2 legs done")" "$OUT"
 check "--loop needs a leg count" "$([ "$(rc_of --loop 8h)" = "1" ] && echo 0 || echo 1)" ""
 
+# --------------------------------------- 13: no earn with the setup egress open
+# The lock used to run only in the process that created the box, so any earn on
+# a box left open by --unlock, or by a first run that died before the lock, ran
+# strangers' prompts with github and npm writable.
+reset_state
+STUB_EXISTS=0 run_keep >/dev/null
+OUT=$(run_keep --unlock); LOGGED=$(cat "$LOG")
+check "--unlock starts no session" "$(hasnt "$LOGGED" "dangerously-skip-permissions")" "$LOGGED"
+OUT=$(run_keep); LOGGED=$(cat "$LOG")
+check "an earn after --unlock closes the setup egress first" "$(has "$OUT" "locked. github.com is denied")" "$OUT"
+check "an earn after --unlock still starts" "$(has "$LOGGED" "dangerously-skip-permissions")" "$LOGGED"
+check "github is denied after that earn" "$(has "$(run_keep --check)" "github.com  denied")" ""
+
+reset_state
+STUB_EXISTS=0 STUB_SB_HOME='' run_keep >/dev/null   # dies on the HOME probe, box left open
+check "the interrupted run did leave github open" "$(has "$(run_keep --check)" "github.com  allowed")" ""
+OUT=$(run_keep); LOGGED=$(cat "$LOG")
+check "a re-run after an interrupted first run locks the box" "$(has "$OUT" "locked. github.com is denied")" "$OUT"
+check "github is denied after that re-run" "$(has "$(run_keep --check)" "github.com  denied")" ""
+
+reset_state
+STUB_EXISTS=0 STUB_RM_NOOP=1 run_keep >/dev/null    # refused, box left open
+OUT=$(STUB_RM_NOOP=1 run_keep); LOGGED=$(cat "$LOG")
+check "a re-run after a refused lock refuses again" "$(has "$OUT" "Refusing to run the box open")" "$OUT"
+check "a re-run after a refused lock starts no session" "$(hasnt "$LOGGED" "dangerously-skip-permissions")" "$LOGGED"
+
+# npm accepts writes just as github does, so github alone does not prove a lock.
+reset_state
+STUB_EXISTS=0 run_keep >/dev/null
+printf 'registry.npmjs.org\n' >> "$TMP_STATE/allowed"
+OUT=$(STUB_RM_NOOP=1 run_keep); LOGGED=$(cat "$LOG")
+check "an open npm registry refuses the run" "$(hasnt "$LOGGED" "dangerously-skip-permissions")" "$OUT"
+
+OUT=$(STUB_EXISTS=0 STUB_SB_CHECK_GARBAGE=1 run_case); LOGGED=$(cat "$LOG")
+check "a lock that cannot be confirmed starts no session" "$(hasnt "$LOGGED" "dangerously-skip-permissions")" "$OUT"
+OUT=$(STUB_EXISTS=0 STUB_SB_CHECK_GARBAGE=1 SLASHWORK_SKIP_POSTURE_CHECK=1 run_case); LOGGED=$(cat "$LOG")
+check "the posture override still covers an unreadable lock" "$(has "$LOGGED" "dangerously-skip-permissions")" "$OUT"
+
+OUT=$(run_case --unlock)
+check "--unlock on a box that does not exist refuses" "$(has "$OUT" "nothing to unlock")" "$OUT"
+
+# ----------------------------------------- 14: config edits reach an existing box
+# The launcher tells the earner to tune CLAUDE.md, so a plain re-run has to carry
+# the edit in. It also has to undo whatever a task left in the mounted copy.
+reset_state
+printf '# v1\n' > "$WORK/CLAUDE.md"
+STUB_EXISTS=0 run_keep >/dev/null
+STAGED="$HOME/.slashwork/sandbox-ws/test-earner"
+inode() { stat -c %i "$1" 2>/dev/null || stat -f %i "$1"; }
+BEFORE=$(inode "$STAGED")
+OUT=$(run_keep)
+check "a re-run with no edits does not claim any" "$(hasnt "$OUT" "earner config changed")" "$OUT"
+printf '# TUNED\n' > "$WORK/CLAUDE.md"
+printf 'planted\n' > "$STAGED/planted.md"
+printf 'host file\n' > "$TMP/victim"
+rm -f "$STAGED/settings.json"; ln -s "$TMP/victim" "$STAGED/settings.json"
+OUT=$(run_keep)
+check "an edited CLAUDE.md reaches the existing box" "$(is "$(cat "$STAGED/CLAUDE.md")" "# TUNED")" "$OUT"
+check "the refresh says the config changed" "$(has "$OUT" "earner config changed")" "$OUT"
+check "a file a task planted is gone" "$([ ! -e "$STAGED/planted.md" ] && echo 0 || echo 1)" ""
+check "the mounted directory itself is kept" "$(is "$(inode "$STAGED")" "$BEFORE")" ""
+check "a planted symlink is not written through" "$(is "$(cat "$TMP/victim")" "host file")" ""
+check "the planted symlink is replaced by the real settings" \
+  "$([ ! -L "$STAGED/settings.json" ] && jq -e '.sandbox.name == "test-earner"' "$STAGED/settings.json" >/dev/null && echo 0 || echo 1)" ""
+
+# A process a task left running can put a symlink back between the delete and the
+# copy, and the host would write the config through it. So the mount is only
+# touched once the box is known to be down, and otherwise nothing starts.
+refused_untouched() { # refused_untouched <what> <env assignments...>
+  local what="$1" rc; shift
+  rm -f "$TMP_STATE/stopped"; printf 'planted\n' > "$STAGED/planted.md"; : > "$LOG"
+  OUT=$( cd "$WORK" && env "$@" ./sandbox.sh 2>&1 ); rc=$?
+  check "$what: the run is refused" "$(has "$OUT" "could not confirm that 'test-earner' is stopped")" "$OUT"
+  check "$what: exits 1" "$(is "$rc" 1)" "$OUT"
+  check "$what: the mount is left alone" "$([ -f "$STAGED/planted.md" ] && echo 0 || echo 1)" "$OUT"
+  check "$what: no session starts" "$(nolog "dangerously-skip-permissions")" "$(cat "$LOG")"
+}
+refused_untouched "a stop that fails" STUB_STOP=fail
+refused_untouched "a stop that exits 0 with the box still up" STUB_STOP=noop
+refused_untouched "the same, read off the plain table" STUB_STOP=noop STUB_LS_JSON=0
+refused_untouched "a stop that fails with no readable status" STUB_STOP=fail STUB_LS_JSON=0 STUB_LS_TABLE=0
+
+touch "$TMP_STATE/stopped"
+OUT=$(STUB_STOP=fail run_keep); LOGGED=$(cat "$LOG")
+check "a failing stop on an already stopped box still runs" "$(has "$LOGGED" "dangerously-skip-permissions")" "$OUT"
+check "and still refreshes the copy" "$([ ! -e "$STAGED/planted.md" ] && echo 0 || echo 1)" "$OUT"
+rm -f "$TMP_STATE/stopped"
+OUT=$(STUB_LS_JSON=0 STUB_LS_TABLE=0 run_keep); LOGGED=$(cat "$LOG")
+check "a clean stop is enough when no status can be read" "$(has "$LOGGED" "dangerously-skip-permissions")" "$OUT"
+
+# ------------------------------------------------ 12: a leg ends when the run does
+# Claude Code stays interactive after the summary, so only the marker says the
+# run is over. Anything but budget_spent used to idle the box to the time cap.
+for st in budget_spent goal_met auth_failed error; do
+  OUT=$(STUB_EXISTS=1 STUB_MARKER="$st" run_case --earn 200cr)
+  check "a $st marker ends the leg" "$(hasnt "$OUT" "nothing stopped the box")" "$OUT"
+  check "a $st marker is named when the leg ends" "$(has "$OUT" "$st")" "$OUT"
+done
+# Every later leg would hold the same dead token, so --loop stops and says so,
+# but only when slashwork rejects the HOST's token too. Tasks can write the marker.
+printf 'host-tok\n' > "$HOME/.slashwork/token"
+legs_created() { printf '%s\n' "$LOGGED" | grep -c '^create --name test-earner'; }
+for code in 401 403; do
+  OUT=$(STUB_EXISTS=0 STUB_MARKER=auth_failed STUB_ME=$code run_case --loop 2 30m); LOGGED=$(cat "$LOG")
+  check "--loop stops when slashwork answers $code for the host token" "$(is "$(legs_created)" 1)" "$LOGGED"
+  check "--loop names the way to replace the token ($code)" "$(has "$OUT" "/earn init --reauth")" "$OUT"
+done
+check "the host token is never on a command line" "$(nolog "host-tok")" "$(cat "$LOG")"
+check "a rejected host token exits 3" \
+  "$(is "$(STUB_EXISTS=0 STUB_MARKER=auth_failed STUB_ME=401 rc_of --loop 2 30m)" 3)" ""
+for code in 200 000 503; do
+  OUT=$(STUB_EXISTS=0 STUB_MARKER=auth_failed STUB_ME=$code run_case --loop 2 30m); LOGGED=$(cat "$LOG")
+  check "an auth_failed marker alone does not stop --loop ($code)" "$(is "$(legs_created)" 2)" "$LOGGED"
+  check "--loop finishes its legs ($code)" "$(has "$OUT" "all 2 legs done")" "$OUT"
+  check "the owner is not told the token was rejected ($code)" "$(hasnt "$OUT" "/earn init --reauth")" "$OUT"
+done
+
 # ------------------------------------------------------- 10: the harness itself
 check "hasnt fails on empty input" "$(is "$(hasnt "" anything)" 1)" ""
+BIG="needle
+$(seq 1 40000)"
+check "has finds an early needle in a large input" "$(has "$BIG" needle)" ""
+check "hasnt sees an early needle in a large input" "$(is "$(hasnt "$BIG" needle)" 1)" ""
 
 echo
 if [ "$FAILED" -eq 0 ]; then echo "all sandbox.sh tests passed"; else echo "sandbox.sh tests FAILED"; fi
