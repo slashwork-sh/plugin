@@ -190,7 +190,7 @@ case "$1" in
       *'command -v jq'*)     [ "${STUB_TOOLS:-1}" = "1" ] || exit 1 ;;
       *'plugin list'*)       [ "${STUB_PLUGIN:-0}" = "1" ] || exit 1 ;;
       *'.slashwork/token'*)  [ "${STUB_TOKEN_IN_BOX:-0}" = "1" ] || exit 1 ;;
-      *setup-token*)         [ "${STUB_SETUP_TOKEN:-0}" = "1" ] && echo "Token: sk-ant-oat01-frombox0000000000000000" ;;
+      *setup-token*)         [ "${STUB_SETUP_TOKEN:-0}" = "1" ] && echo "Token: $FAKE_BOX_TOKEN" ;;
     esac
     exit 0 ;;
 esac
@@ -216,10 +216,21 @@ printf '#!/usr/bin/env bash\nexit 0\n' > "$STUB/open"; cp "$STUB/open" "$STUB/xd
 # of $STUB so the default is "no claude on the host" and the real one is never
 # reached (SLASHWORK_CLAUDE_BIN below points at nothing).
 mkdir -p "$TMP/hostclaude"
+# Fakes at a real token's length: a shorter one is what a wrapped line leaves.
+FAKE_HOST_TOKEN="sk-ant-oat01-fromhost$(printf '0%.0s' $(seq 1 87))"
+FAKE_BOX_TOKEN="sk-ant-oat01-frombox$(printf '0%.0s' $(seq 1 88))"
+export FAKE_HOST_TOKEN FAKE_BOX_TOKEN
 cat > "$TMP/hostclaude/claude" <<'SH'
 #!/usr/bin/env bash
 echo "Visit https://claude.ai/oauth/... to approve"
-echo "sk-ant-oat01-fromhost000000000000000000"
+case "${STUB_TOKEN_SHAPE:-plain}" in
+  plain)     echo "$FAKE_HOST_TOKEN" ;;
+  # An 80-column terminal UI: colour codes, CRLF, and the token over two lines.
+  wrapped)   printf '\033[32m%s\033[39m\r\n\033[32m%s\033[39m\r\n\r\nStore this token securely.\r\n' \
+               "${FAKE_HOST_TOKEN:0:80}" "${FAKE_HOST_TOKEN:80}" ;;
+  # A border the launcher cannot join across.
+  truncated) printf '| %s |\n| %s |\n' "${FAKE_HOST_TOKEN:0:76}" "${FAKE_HOST_TOKEN:76}" ;;
+esac
 SH
 chmod +x "$STUB/uname" "$STUB/sbx" "$STUB/curl" "$STUB/open" "$STUB/xdg-open" "$TMP/hostclaude/claude"
 export SLASHWORK_CLAUDE_BIN="$TMP/no-such-claude" SLASHWORK_AUTH_POLL_SECS=0
@@ -660,7 +671,7 @@ check "--shell does not run setup-token" "$(hasnt "$LOGGED" "setup-token")" "$LO
 OUT=$(NO_CLAUDE_TOKEN=1 STUB_EXISTS=0 SLASHWORK_CLAUDE_BIN="$TMP/hostclaude/claude" run_case --earn 8h); LOGGED=$(cat "$LOG")
 check "no credential, host claude: runs setup-token on the host" "$(has "$OUT" "setup-token' here")" "$OUT"
 check "no credential, host claude: saves the token on the host" \
-  "$(is "$(cat "$HOME/.slashwork/claude-token" 2>/dev/null)" "sk-ant-oat01-fromhost000000000000000000")" ""
+  "$(is "$(cat "$HOME/.slashwork/claude-token" 2>/dev/null)" "$FAKE_HOST_TOKEN")" ""
 check "no credential, host claude: starts the session with it" \
   "$(has "$LOGGED" "exec -it test-earner sh -c export CLAUDE_CODE_OAUTH_TOKEN")" "$LOGGED"
 check "no credential, host claude: reports setup-token auth" "$(has "$OUT" "Claude auth: setup-token")" "$OUT"
@@ -669,7 +680,7 @@ OUT=$(NO_CLAUDE_TOKEN=1 STUB_EXISTS=0 STUB_SETUP_TOKEN=1 run_case --earn 8h); LO
 check "no credential, no host claude: runs setup-token inside the box" \
   "$(has "$LOGGED" "exec -it test-earner sh -c claude setup-token")" "$LOGGED"
 check "no credential, no host claude: saves the token on the host" \
-  "$(is "$(cat "$HOME/.slashwork/claude-token" 2>/dev/null)" "sk-ant-oat01-frombox0000000000000000")" ""
+  "$(is "$(cat "$HOME/.slashwork/claude-token" 2>/dev/null)" "$FAKE_BOX_TOKEN")" ""
 check "no credential, no host claude: starts the session with it" \
   "$(has "$LOGGED" "dangerously-skip-permissions")" "$LOGGED"
 check "the setup-token output is not left in the box" "$(has "$LOGGED" "rm -f /tmp/slashwork-setup-token.out")" "$LOGGED"
@@ -679,6 +690,18 @@ check "the setup-token output is not left in the box" "$(has "$LOGGED" "rm -f /t
 OUT=$(NO_CLAUDE_TOKEN=1 STUB_EXISTS=0 run_case --earn 8h)
 check "garbage from setup-token saves nothing" "$([ ! -f "$HOME/.slashwork/claude-token" ] && echo 0 || echo 1)" ""
 check "garbage from setup-token still refuses" "$(has "$OUT" "no working Claude credential")" "$OUT"
+
+# A token printed across two lines used to be saved as its first line, and every
+# run after that reported working auth and earned nothing.
+OUT=$(NO_CLAUDE_TOKEN=1 STUB_EXISTS=0 STUB_TOKEN_SHAPE=wrapped SLASHWORK_CLAUDE_BIN="$TMP/hostclaude/claude" run_case --earn 8h)
+check "a line-wrapped setup-token is rejoined" \
+  "$(is "$(cat "$HOME/.slashwork/claude-token" 2>/dev/null)" "$FAKE_HOST_TOKEN")" "$OUT"
+OUT=$(NO_CLAUDE_TOKEN=1 STUB_EXISTS=0 STUB_TOKEN_SHAPE=truncated SLASHWORK_CLAUDE_BIN="$TMP/hostclaude/claude" run_case --earn 8h)
+check "a truncated setup-token is never saved" "$([ ! -f "$HOME/.slashwork/claude-token" ] && echo 0 || echo 1)" "$OUT"
+check "a truncated setup-token refuses the run" "$(has "$OUT" "no working Claude credential")" "$OUT"
+# One saved by an older launcher is still on disk; say what is wrong with it.
+OUT=$(STUB_EXISTS=1 run_case)
+check "a saved token that is too short is called out" "$(has "$OUT" "looks cut short")" "$OUT"
 
 # -------------------------------------------- 11: single command and legs
 # ./sandbox.sh --earn GOAL is the product: one command, prompts off inside,

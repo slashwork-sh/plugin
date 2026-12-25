@@ -637,10 +637,29 @@ fi
 # ~/.claude/.credentials.json copied in, which works with no setup but is the
 # same credential your desktop session runs on, so revoking it means logging
 # out everywhere. Say which one was used; the difference matters.
+# A setup-token runs to about 108 characters. Anything much shorter is one that
+# a terminal wrapped and a line-based read cut off: it looks right and fails
+# every request.
+token_ok() { printf '%s' "$1" | grep -qE '^sk-ant-oat01-[A-Za-z0-9_-]{87,}$'; }
+# Read the token out of setup-token's terminal output: drop CRs and escape
+# codes, then join the lines that continue a token which ran to the line's end.
+read_setup_token() {
+  LC_ALL=C tr -d '\r' < "$1" | LC_ALL=C sed -E "s/$(printf '\033')\\[[0-9;?]*[A-Za-z]//g" | LC_ALL=C awk '
+    { gsub(/^[ \t]+|[ \t]+$/, "") }
+    more && /^[A-Za-z0-9_-]+$/ { tok = tok $0; next }
+    { more = 0 }
+    match($0, /sk-ant-oat01-[A-Za-z0-9_-]+/) {
+      tok = substr($0, RSTART, RLENGTH); more = (RSTART + RLENGTH > length($0))
+    }
+    END { print tok }'
+}
+
 CLAUDE_AUTH="none"
 if [ -f "$HOME/.slashwork/claude-token" ]; then
   _tok=$(tr -d '[:space:]' < "$HOME/.slashwork/claude-token")
   if [ -n "$_tok" ]; then
+    token_ok "$_tok" \
+      || say "SANDBOX: warning, the token in ~/.slashwork/claude-token looks cut short. If the box says it is not logged in, delete that file and re-run to get a new one."
     sbx exec "$NAME" sh -c "mkdir -p \"$SB_HOME/.slashwork\"" >/dev/null 2>&1
     sbx cp "$HOME/.slashwork/claude-token" "$NAME:$SB_HOME/.slashwork/claude-token" >/dev/null 2>&1 \
       && own_in_box "$SB_HOME/.slashwork/claude-token" \
@@ -690,13 +709,14 @@ if { [ "$CLAUDE_AUTH" = "none" ] || [ "$CLAUDE_AUTH" = "stale" ]; } && [ "$MODE"
     sbx exec -it "$NAME" sh -c 'claude setup-token 2>&1 | tee /tmp/slashwork-setup-token.out'
     sbx exec "$NAME" sh -c 'cat /tmp/slashwork-setup-token.out 2>/dev/null; rm -f /tmp/slashwork-setup-token.out' > "$_out" 2>/dev/null
   fi
-  _tok=$(grep -oE 'sk-ant-oat01-[A-Za-z0-9_-]{16,}' "$_out" | tail -n1)
+  _tok=$(read_setup_token "$_out")
   rm -f "$_out"
-  if [ -z "$_tok" ] && [ -t 0 ]; then
+  if ! token_ok "$_tok" && [ -t 0 ]; then
     printf 'SANDBOX: could not read the token off that output. Paste it here (input is hidden): '
     IFS= read -rs _tok; echo
+    _tok=$(printf '%s' "$_tok" | tr -d '[:space:]')
   fi
-  if printf '%s' "$_tok" | grep -qE '^sk-ant-oat01-[A-Za-z0-9_-]{16,}$'; then
+  if token_ok "$_tok"; then
     ( umask 077; mkdir -p "$HOME/.slashwork" && printf '%s' "$_tok" > "$HOME/.slashwork/claude-token" ) \
       && say "SANDBOX: wrote ~/.slashwork/claude-token (revoke it at claude.ai to cut the box off)"
     sbx exec "$NAME" sh -c "mkdir -p \"$SB_HOME/.slashwork\"" >/dev/null 2>&1
@@ -704,7 +724,7 @@ if { [ "$CLAUDE_AUTH" = "none" ] || [ "$CLAUDE_AUTH" = "stale" ]; } && [ "$MODE"
       && own_in_box "$SB_HOME/.slashwork/claude-token" \
       && CLAUDE_AUTH="setup-token"
   else
-    say "SANDBOX: no token came out of setup-token"
+    say "SANDBOX: no complete token came out of setup-token"
   fi
   unset _out _tok
 fi
