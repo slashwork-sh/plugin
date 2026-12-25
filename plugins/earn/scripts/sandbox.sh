@@ -40,7 +40,7 @@ set -uo pipefail
 
 say()  { printf '%s\n' "$*"; }
 fail() { printf 'SANDBOX: %s\n' "$*" >&2; exit 1; }
-# How a leg tells --loop that the token was rejected.
+# How a leg tells --loop that slashwork rejected this host's token.
 RC_AUTH=3
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -373,7 +373,8 @@ if [ "$MODE" = "loop" ]; then
       fail "could not remove '$NAME' before leg $leg; refusing to reuse a box a task may have altered"
     fi
     SLASHWORK_LOOP_LEG=1 "$0" --earn "$GOAL"; rc=$?
-    # The next leg would carry the same dead token, so stop instead.
+    # The next leg would carry the same dead token, so stop instead. A leg only
+    # returns this after the host checked its own token; see host_token_status.
     [ "$rc" -eq "$RC_AUTH" ] && exit "$rc"
     [ "$rc" -eq 0 ] || say "SANDBOX: leg $leg ended with status $rc"
     sleep 5
@@ -414,13 +415,44 @@ stage_workspace() {
   fi
   fill_workspace
 }
+# What sbx says the box is doing, lowercased, or nothing if it cannot be read.
+# The JSON listing first; the plain table's third column (SANDBOX AGENT STATUS)
+# for a host without jq.
+box_status() {
+  local st
+  st=$(sbx ls --json 2>/dev/null \
+    | jq -r --arg n "$NAME" '[.. | objects | select(.name? == $n) | .status? | strings] | first // empty' 2>/dev/null)
+  [ -n "$st" ] || st=$(sbx ls 2>/dev/null | awk -v n="$NAME" '$1 == n { print $3; exit }')
+  printf '%s' "$st" | tr '[:upper:]' '[:lower:]'
+}
+# Stop the box and return 0 only once it is down. The reported status decides,
+# not the exit code of the stop: a box that was already stopped may make the stop
+# fail, and a stop that exits 0 may leave it running. The exit code counts only
+# when no status can be read.
+stop_box() {
+  local rc st i
+  sbx stop "$NAME" >/dev/null 2>&1; rc=$?
+  for i in 1 2 3 4 5; do
+    st=$(box_status)
+    case "$st" in
+      stopped) return 0 ;;
+      "")      return "$rc" ;;
+    esac
+    [ "$i" -eq 5 ] || sleep "${SLASHWORK_PROBE_SLEEP_SECS:-3}"
+  done
+  return 1
+}
 # The same copy into a box that already exists, so a tuned CLAUDE.md is used and
 # anything a task wrote into the old copy is not. The directory is the mount, so
 # it is emptied, never replaced. The box is stopped first: tasks can write here,
 # and a process still running in the box could swap in a symlink between the
-# delete and the copy and have the host write through it.
+# delete and the copy and have the host write through it. So a box that is not
+# known to be down is refused before anything in the mount is touched.
 refresh_workspace() {
-  sbx stop "$NAME" >/dev/null 2>&1
+  stop_box || fail "could not confirm that '$NAME' is stopped, so its copy of the earner config was not
+refreshed and no run was started. Stop it and retry:
+  sbx stop $NAME
+Or './sandbox.sh --rebuild' for a new box."
   if ! { mkdir -p "$WS" && find "$WS" -mindepth 1 -delete; }; then
     fail "could not refresh the box's copy of the earner config at $WS"
   fi
@@ -822,6 +854,21 @@ leg_status() {
   sbx exec "$NAME" sh -c 'cat /tmp/slashwork-earn-*.json' 2>/dev/null \
     | sed -nE 's/.*"status":"(budget_spent|goal_met|auth_failed|error)".*/\1/p' | tail -n1
 }
+# An auth_failed marker is only a claim. Tasks can write /tmp inside the box, and
+# the listener writes one on a single stray 401, so the host asks slashwork about
+# its own token before it believes it. Prints the HTTP status, 000 if there was
+# no answer. The token goes in on stdin so it never reaches argv, and only to
+# https or this machine, the same rule the listener has.
+host_token_status() {
+  local code
+  case "$SW_BASE" in
+    https://*|http://localhost|http://localhost:*|http://127.0.0.1|http://127.0.0.1:*) : ;;
+    *) printf 000; return ;;
+  esac
+  code=$(printf 'header = "authorization: Bearer %s"\n' "$(tr -d '[:space:]' 2>/dev/null < "$HOME/.slashwork/token")" \
+    | curl -sS --config - -o /dev/null -w '%{http_code}' --max-time 20 "$SW_BASE/api/me" 2>/dev/null)
+  printf '%s' "${code:-000}"
+}
 LEG_END=$(mktemp) || fail "could not create a temp file"
 leg_watchdog() {
   local start status; start=$(date +%s)
@@ -865,9 +912,17 @@ wait "$WATCHDOG_PID" 2>/dev/null
 sbx stop "$NAME" >/dev/null 2>&1
 LEG_RESULT=$(cat "$LEG_END" 2>/dev/null); rm -f "$LEG_END"
 say "SANDBOX: leg ended"
+# Only a rejection the host sees itself stops --loop. Anything else is an ordinary
+# leg end, or one task writing a marker could end every leg still to come.
 if [ "$LEG_RESULT" = "auth_failed" ]; then
-  printf 'SANDBOX: %s\n' "slashwork rejected the token at ~/.slashwork/token. Run /earn init --reauth, or delete that file and re-run to sign in again." >&2
-  exit "$RC_AUTH"
+  _me=$(host_token_status)
+  case "$_me" in
+    401|403)
+      printf 'SANDBOX: %s\n' "slashwork rejected the token at ~/.slashwork/token. Run /earn init --reauth, or delete that file and re-run to sign in again." >&2
+      exit "$RC_AUTH" ;;
+    200) say "SANDBOX: the box reported a rejected token, but slashwork accepts the one at ~/.slashwork/token; treating this as an ordinary leg end" ;;
+    *)   say "SANDBOX: the box reported a rejected token and this host could not check it (GET $SW_BASE/api/me -> $_me); treating this as an ordinary leg end" ;;
+  esac
 fi
 [ "${SLASHWORK_LOOP_LEG:-0}" = "1" ] \
   || say "SANDBOX: to keep earning around the clock: screen -S earner $0 --loop 25 8h"

@@ -79,6 +79,11 @@ SH
 #   STUB_CURL_NOAUTH=1   the coordinator's sign-in start returns nothing
 #   STUB_MARKER=status   the session leaves this listener/goal marker, then stays
 #                        open, as Claude Code does, until the box is stopped
+#   STUB_STOP=fail       `sbx stop` exits 1 and changes nothing
+#   STUB_STOP=noop       `sbx stop` exits 0 and changes nothing
+#   STUB_LS_JSON=0       `sbx ls --json` prints nothing usable
+#   STUB_LS_TABLE=0      neither does the plain `sbx ls` table
+#   STUB_ME=code         what the coordinator answers GET /api/me (default 200)
 #   STUB_FAIL="a b"      subcommands to exit 1 on
 #   STUB_FAIL_MATCH=s    exit 1 when the whole argv contains s
 cat > "$STUB/sbx" <<'SH'
@@ -113,7 +118,14 @@ case "$1" in
   ls)
     [ "${STUB_AUTH:-1}" = "1" ] || { echo "ERROR: Not authenticated to Docker" >&2; exit 1; }
     if [ -f "$EXISTS" ] || { [ "${STUB_EXISTS:-0}" = "1" ] && [ ! -f "$TMP_STATE/removed" ]; }; then
-      echo "test-earner"
+      st=running; [ -f "$TMP_STATE/stopped" ] && st=stopped
+      case "$*" in
+        *-q*)     echo "test-earner" ;;
+        *--json*) [ "${STUB_LS_JSON:-1}" = "1" ] || { echo "unknown flag: --json" >&2; exit 1; }
+                  printf '{"sandboxes":[{"name":"other","status":"stopped"},{"name":"test-earner","agent":"claude","status":"%s"}]}\n' "$st" ;;
+        *)        [ "${STUB_LS_TABLE:-1}" = "1" ] || exit 0
+                  printf 'SANDBOX      AGENT   STATUS   PORTS  WORKSPACE\nother        claude  stopped\ntest-earner  claude  %s\n' "$st" ;;
+      esac
     fi
     exit 0 ;;
 
@@ -168,7 +180,9 @@ case "$1" in
     exit 0 ;;
 
   create) touch "$EXISTS"; rm -f "$TMP_STATE/removed"; exit 0 ;;
-  stop)   touch "$TMP_STATE/stopped"; exit 0 ;;
+  stop)
+    case "${STUB_STOP:-}" in fail) exit 1 ;; noop) exit 0 ;; esac
+    touch "$TMP_STATE/stopped"; exit 0 ;;
   rm)     rm -f "$EXISTS"; touch "$TMP_STATE/removed"; exit 0 ;;
   cp)     exit 0 ;;
   run)    exit 0 ;;
@@ -206,6 +220,8 @@ case "$*" in
   *auth/cli/start*)
     [ "${STUB_CURL_NOAUTH:-0}" = "1" ] && exit 0
     echo '{"request_id":"r1","verify_url":"https://slashwork.sh/auth/cli/r1"}' ;;
+  # The header comes in on stdin (`--config -`); without it, nobody is signed in.
+  */api/me*) if grep -q 'authorization: Bearer .'; then printf '%s' "${STUB_ME:-200}"; else printf 401; fi ;;
   *auth/cli/r1/token*) printf '{"token":"tok-from-flow"}\n200' ;;
 esac
 exit 0
@@ -785,6 +801,31 @@ check "a planted symlink is not written through" "$(is "$(cat "$TMP/victim")" "h
 check "the planted symlink is replaced by the real settings" \
   "$([ ! -L "$STAGED/settings.json" ] && jq -e '.sandbox.name == "test-earner"' "$STAGED/settings.json" >/dev/null && echo 0 || echo 1)" ""
 
+# A process a task left running can put a symlink back between the delete and the
+# copy, and the host would write the config through it. So the mount is only
+# touched once the box is known to be down, and otherwise nothing starts.
+refused_untouched() { # refused_untouched <what> <env assignments...>
+  local what="$1" rc; shift
+  rm -f "$TMP_STATE/stopped"; printf 'planted\n' > "$STAGED/planted.md"; : > "$LOG"
+  OUT=$( cd "$WORK" && env "$@" ./sandbox.sh 2>&1 ); rc=$?
+  check "$what: the run is refused" "$(has "$OUT" "could not confirm that 'test-earner' is stopped")" "$OUT"
+  check "$what: exits 1" "$(is "$rc" 1)" "$OUT"
+  check "$what: the mount is left alone" "$([ -f "$STAGED/planted.md" ] && echo 0 || echo 1)" "$OUT"
+  check "$what: no session starts" "$(nolog "dangerously-skip-permissions")" "$(cat "$LOG")"
+}
+refused_untouched "a stop that fails" STUB_STOP=fail
+refused_untouched "a stop that exits 0 with the box still up" STUB_STOP=noop
+refused_untouched "the same, read off the plain table" STUB_STOP=noop STUB_LS_JSON=0
+refused_untouched "a stop that fails with no readable status" STUB_STOP=fail STUB_LS_JSON=0 STUB_LS_TABLE=0
+
+touch "$TMP_STATE/stopped"
+OUT=$(STUB_STOP=fail run_keep); LOGGED=$(cat "$LOG")
+check "a failing stop on an already stopped box still runs" "$(has "$LOGGED" "dangerously-skip-permissions")" "$OUT"
+check "and still refreshes the copy" "$([ ! -e "$STAGED/planted.md" ] && echo 0 || echo 1)" "$OUT"
+rm -f "$TMP_STATE/stopped"
+OUT=$(STUB_LS_JSON=0 STUB_LS_TABLE=0 run_keep); LOGGED=$(cat "$LOG")
+check "a clean stop is enough when no status can be read" "$(has "$LOGGED" "dangerously-skip-permissions")" "$OUT"
+
 # ------------------------------------------------ 12: a leg ends when the run does
 # Claude Code stays interactive after the summary, so only the marker says the
 # run is over. Anything but budget_spent used to idle the box to the time cap.
@@ -793,11 +834,24 @@ for st in budget_spent goal_met auth_failed error; do
   check "a $st marker ends the leg" "$(hasnt "$OUT" "nothing stopped the box")" "$OUT"
   check "a $st marker is named when the leg ends" "$(has "$OUT" "$st")" "$OUT"
 done
-# Every later leg would hold the same dead token, so --loop stops and says so.
-OUT=$(STUB_EXISTS=0 STUB_MARKER=auth_failed run_case --loop 3 30m); LOGGED=$(cat "$LOG")
-check "--loop stops on a rejected token" \
-  "$(is "$(printf '%s\n' "$LOGGED" | grep -c '^create --name test-earner')" 1)" "$LOGGED"
-check "--loop names the way to replace the token" "$(has "$OUT" "/earn init --reauth")" "$OUT"
+# Every later leg would hold the same dead token, so --loop stops and says so,
+# but only when slashwork rejects the HOST's token too. Tasks can write the marker.
+printf 'host-tok\n' > "$HOME/.slashwork/token"
+legs_created() { printf '%s\n' "$LOGGED" | grep -c '^create --name test-earner'; }
+for code in 401 403; do
+  OUT=$(STUB_EXISTS=0 STUB_MARKER=auth_failed STUB_ME=$code run_case --loop 2 30m); LOGGED=$(cat "$LOG")
+  check "--loop stops when slashwork answers $code for the host token" "$(is "$(legs_created)" 1)" "$LOGGED"
+  check "--loop names the way to replace the token ($code)" "$(has "$OUT" "/earn init --reauth")" "$OUT"
+done
+check "the host token is never on a command line" "$(nolog "host-tok")" "$(cat "$LOG")"
+check "a rejected host token exits 3" \
+  "$(is "$(STUB_EXISTS=0 STUB_MARKER=auth_failed STUB_ME=401 rc_of --loop 2 30m)" 3)" ""
+for code in 200 000 503; do
+  OUT=$(STUB_EXISTS=0 STUB_MARKER=auth_failed STUB_ME=$code run_case --loop 2 30m); LOGGED=$(cat "$LOG")
+  check "an auth_failed marker alone does not stop --loop ($code)" "$(is "$(legs_created)" 2)" "$LOGGED"
+  check "--loop finishes its legs ($code)" "$(has "$OUT" "all 2 legs done")" "$OUT"
+  check "the owner is not told the token was rejected ($code)" "$(hasnt "$OUT" "/earn init --reauth")" "$OUT"
+done
 
 # ------------------------------------------------------- 10: the harness itself
 check "hasnt fails on empty input" "$(is "$(hasnt "" anything)" 1)" ""
