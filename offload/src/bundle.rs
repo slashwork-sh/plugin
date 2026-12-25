@@ -42,6 +42,14 @@ pub const BUNDLE_MAX_BYTES: usize = 48 * 1024;
 /// Cap per inlined file the prompt names (task briefs, specs).
 pub const INLINE_FILE_MAX_BYTES: usize = 16 * 1024;
 
+/// Cap on reading a `.diff` or `.patch` the prompt names. It is the material
+/// itself, so it gets the whole bundle budget and is trimmed to that by file;
+/// this only bounds how much is read to do it.
+const NAMED_DIFF_MAX_BYTES: usize = 1024 * 1024;
+
+/// How many paths a notice spells out before it only counts the rest.
+const NOTICE_MAX_PATHS: usize = 50;
+
 /// Diff paths never worth shipping: lockfiles and minified bundles carry
 /// high-entropy runs that trip the secret scan and say nothing a reviewer
 /// needs, and the opt-in marker is this feature's own plumbing. The marker is
@@ -185,25 +193,42 @@ fn is_ignored(root: &Path, rel: &str) -> bool {
 /// Neither is review material, and one large stray file would push an
 /// otherwise fine bundle over the cap. A symlink is skipped as well: reading it
 /// would ship whatever it points at, which can be anywhere on the machine.
-fn untracked_diff(root: &Path) -> String {
-    let mut args = vec!["ls-files", "--others", "--exclude-standard", "--", "."];
+///
+/// Returns the diff and the paths it had to skip, so the bundle can say what is
+/// missing instead of passing for the whole change. Credential files are left
+/// out of both.
+fn untracked_diff(root: &Path) -> (String, Vec<String>) {
+    // `-z`, because git quotes and escapes a non-ASCII name otherwise, and the
+    // quoted form is not a path that exists.
+    let mut args = vec![
+        "ls-files",
+        "-z",
+        "--others",
+        "--exclude-standard",
+        "--",
+        ".",
+    ];
     args.extend_from_slice(DIFF_EXCLUDES);
-    let Some(list) = git_out(root, &args) else {
-        return String::new();
-    };
     let mut out = String::new();
-    for rel in list.lines().map(str::trim).filter(|l| !l.is_empty()) {
+    let mut skipped = Vec::new();
+    let Some(list) = git_out(root, &args) else {
+        return (out, skipped);
+    };
+    for rel in list.split('\0').filter(|l| !l.is_empty()) {
         if is_credential_file(rel) {
             continue;
         }
         let path = root.join(rel);
-        let Ok(meta) = path.symlink_metadata() else {
-            continue;
+        let content = match path.symlink_metadata() {
+            // A nested repository is listed as a directory. Not a file, not ours.
+            Ok(meta) if meta.is_dir() => continue,
+            Ok(meta) if meta.is_file() && meta.len() <= INLINE_FILE_MAX_BYTES as u64 => {
+                std::fs::read_to_string(&path).ok()
+            }
+            _ => None,
         };
-        if !meta.is_file() || meta.len() > INLINE_FILE_MAX_BYTES as u64 {
-            continue;
-        }
-        let Ok(content) = std::fs::read_to_string(&path) else {
+        let Some(content) = content else {
+            skipped.push(rel.to_string());
             continue;
         };
         let _ = write!(
@@ -215,20 +240,48 @@ fn untracked_diff(root: &Path) -> String {
             let _ = writeln!(out, "+{line}");
         }
     }
-    out
+    (out, skipped)
+}
+
+/// Join paths for a notice, spelling out at most [`NOTICE_MAX_PATHS`].
+fn list_paths<'a>(paths: impl Iterator<Item = &'a str>, count: usize) -> String {
+    let shown: Vec<String> = paths
+        .take(NOTICE_MAX_PATHS)
+        .map(|p| p.replace(char::is_control, "?"))
+        .collect();
+    let more = count - shown.len();
+    if more == 0 {
+        shown.join(", ")
+    } else {
+        format!("{} and {more} more", shown.join(", "))
+    }
+}
+
+/// What [`material_diff`] collected.
+struct Material {
+    diff: String,
+    /// Untracked files that are part of the change and not in `diff`.
+    skipped: Vec<String>,
+    /// The merge base when `diff` is the branch's, `None` for uncommitted work.
+    branch_base: Option<String>,
 }
 
 /// The uncommitted diff (tracked changes plus files that exist only in the
 /// working tree), or on a genuinely clean tree the branch diff against the
 /// frozen origin default branch. Lockfiles and minified assets are excluded
 /// from all of them.
-fn material_diff(root: &Path) -> Option<String> {
+fn material_diff(root: &Path) -> Option<Material> {
     let mut args = vec!["diff", "HEAD", "--", "."];
     args.extend_from_slice(DIFF_EXCLUDES);
     let mut working = git_out(root, &args)?;
-    working.push_str(&untracked_diff(root));
+    let (untracked, skipped) = untracked_diff(root);
+    working.push_str(&untracked);
     if !working.trim().is_empty() {
-        return Some(working);
+        return Some(Material {
+            diff: working,
+            skipped,
+            branch_base: None,
+        });
     }
     for base in ["origin/main", "origin/master"] {
         let Some(mb) = git_out(root, &["merge-base", "HEAD", base]) else {
@@ -239,21 +292,109 @@ fn material_diff(root: &Path) -> Option<String> {
         args.extend_from_slice(DIFF_EXCLUDES);
         let branch = git_out(root, &args)?;
         if !branch.trim().is_empty() {
-            return Some(branch);
+            return Some(Material {
+                diff: branch,
+                skipped,
+                branch_base: Some(mb),
+            });
         }
     }
     None
 }
 
+/// The full hash of a commit-ish, if this repo has it.
+fn commit_hash(root: &Path, rev: &str) -> Option<String> {
+    let spec = format!("{rev}^{{commit}}");
+    let args = [
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        "--end-of-options",
+        &spec,
+    ];
+    git_out(root, &args).map(|out| out.trim().to_string())
+}
+
+/// The first commit or range the prompt names that `branch_base..HEAD` is not a
+/// diff of, if there is one.
+///
+/// A prompt that says "review commit abc1234" is about that commit. Without this
+/// it was sent with whatever the working tree held, and the review of the wrong
+/// change came back in place of the right one. Only names this repo resolves
+/// count, so a hex word or a UUID in the prose is not a commit.
+fn unmatched_revision(prompt: &str, root: &Path, branch_base: Option<&str>) -> Option<String> {
+    static REVISION: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b[0-9a-f]{7,40}\b|\bHEAD(?:[~^][0-9]*)+").unwrap()
+    });
+    static RANGE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"^([\w./~^@-]*[\w~^])\.{2,3}([\w][\w./~^@-]*)$").unwrap()
+    });
+
+    let head = commit_hash(root, "HEAD")?;
+    // One commit on the branch: naming that commit names the branch diff.
+    let single = branch_base.is_some() && commit_hash(root, "HEAD^").as_deref() == branch_base;
+    let mut first_other = None;
+    let mut names_base = false;
+    let mut names_head = false;
+    let mut seen = Vec::new();
+    for token in prompt.split_whitespace() {
+        let token = token.trim_matches(|c: char| ",.;:!?)('\"`".contains(c));
+        if seen.contains(&token) {
+            continue;
+        }
+        seen.push(token);
+        if let Some(range) = RANGE.captures(token) {
+            let (from, to) = (&range[1], &range[2]);
+            if let (Some(_), Some(to_hash)) = (commit_hash(root, from), commit_hash(root, to)) {
+                let base = git_out(root, &["merge-base", from, to]);
+                if to_hash != head || base.as_deref().map(str::trim) != branch_base {
+                    return Some(token.to_string());
+                }
+                names_base = true;
+                continue;
+            }
+        }
+        // A hash inside a path is a file or directory name.
+        if token.contains('/') {
+            continue;
+        }
+        for found in REVISION.find_iter(token) {
+            let Some(hash) = commit_hash(root, found.as_str()) else {
+                continue;
+            };
+            if branch_base == Some(hash.as_str()) {
+                names_base = true;
+            } else if branch_base.is_some() && hash == head {
+                names_head = true;
+                first_other.get_or_insert_with(|| found.as_str().to_string());
+            } else {
+                return Some(found.as_str().to_string());
+            }
+        }
+    }
+    if names_head && !names_base && !single {
+        return first_other;
+    }
+    None
+}
+
+/// Whether a path is a diff by its extension.
+fn is_diff_file(rel: &str) -> bool {
+    Path::new(rel)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("diff") || ext.eq_ignore_ascii_case("patch"))
+}
+
 /// Files the prompt names by absolute path under the repo root, as
 /// `(token as written, repo-relative path, content)`. Canonical paths do the
 /// matching, so Windows separators and symlinked temp dirs compare correctly;
-/// anything missing, outside the root, or over the per-file cap is skipped.
+/// anything missing, outside the root, or not a file is skipped.
 /// Trailing punctuation is trimmed so a path ending a sentence still resolves.
 ///
 /// `Err` is a reason to decline the whole bundle: the prompt names a file that
-/// must not leave the machine, one that git ignores or that holds credentials.
-/// Dropping it and sending the rest would get a review of something else.
+/// must not leave the machine, one that git ignores or that holds credentials,
+/// or one that does not fit. Dropping it and sending the rest would get a review
+/// of something else.
 fn named_files(prompt: &str, root: &Path) -> Result<Vec<(String, String, String)>, String> {
     let Ok(root_canon) = root.canonicalize() else {
         return Ok(Vec::new());
@@ -289,11 +430,24 @@ fn named_files(prompt: &str, root: &Path) -> Result<Vec<(String, String, String)
         if meta.is_file() && (is_credential_file(&rel) || is_ignored(root, &rel)) {
             return Err(format!("the prompt names {rel}, which must not leave"));
         }
-        if !meta.is_file() || meta.len() > INLINE_FILE_MAX_BYTES as u64 {
+        if !meta.is_file() {
             continue;
         }
+        let cap = if is_diff_file(&rel) {
+            NAMED_DIFF_MAX_BYTES
+        } else {
+            INLINE_FILE_MAX_BYTES
+        };
+        if meta.len() > cap as u64 {
+            return Err(format!(
+                "the prompt names {rel}, which is over the {}KB cap",
+                cap / 1024
+            ));
+        }
         let Ok(content) = std::fs::read_to_string(&canon) else {
-            continue;
+            return Err(format!(
+                "the prompt names {rel}, which is not readable text"
+            ));
         };
         seen.push(rel.clone());
         out.push((token.to_string(), rel, content));
@@ -327,7 +481,7 @@ fn trim_diff(diff: &str, budget: usize) -> (String, Vec<String>) {
         format!(
             "\n=== {} files omitted to fit the size limit: {} ===\n",
             paths.len(),
-            paths.join(", ")
+            list_paths(paths.iter().map(String::as_str), paths.len())
         )
     }
 
@@ -449,9 +603,18 @@ fn rebuild(
     diff: &str,
     files: &[(String, String, String)],
     named_diff: Option<&(String, String)>,
+    skipped: &[String],
 ) -> String {
     let mut bundle = String::from("=== diff ===\n");
     bundle.push_str(diff);
+    if !skipped.is_empty() {
+        let _ = write!(
+            bundle,
+            "\n=== new files in this change that are not shown here ({}): {} ===\n",
+            skipped.len(),
+            list_paths(skipped.iter().map(String::as_str), skipped.len())
+        );
+    }
     for (_, rel, content) in files {
         // The named diff became the material above; do not ship it twice.
         if named_diff.is_some_and(|(r, _)| r == rel) {
@@ -497,23 +660,24 @@ pub fn bundle_review(prompt: &str, cwd: &Path) -> BundleOutcome {
     // (and on a plan of any length, pushes the bundle over the cap).
     let named_diff = files
         .iter()
-        .find(|(_, rel, _)| {
-            Path::new(rel.as_str()).extension().is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("diff") || ext.eq_ignore_ascii_case("patch")
-            })
-        })
+        .find(|(_, rel, _)| is_diff_file(rel))
         .map(|(_, rel, content)| (rel.clone(), content.clone()));
 
-    let diff = if let Some((_, content)) = &named_diff {
-        content.clone()
+    let (diff, skipped) = if let Some((_, content)) = &named_diff {
+        (content.clone(), Vec::new())
     } else {
         let Some(material) = material_diff(&root) else {
             return BundleOutcome::NotEligible;
         };
-        material
+        if let Some(rev) = unmatched_revision(prompt, &root, material.branch_base.as_deref()) {
+            return BundleOutcome::Declined {
+                reason: format!("the prompt names {rev}, which is not the diff at hand"),
+            };
+        }
+        (material.diff, material.skipped)
     };
 
-    let mut bundle = rebuild(&diff, &files, named_diff.as_ref());
+    let mut bundle = rebuild(&diff, &files, named_diff.as_ref(), &skipped);
     // Over the cap, drop whole files from the diff until it fits rather than
     // discarding the bundle. All-or-nothing threw away every review whose task
     // happened to touch one large file, and on a branch carrying more than one
@@ -532,7 +696,7 @@ pub fn bundle_review(prompt: &str, cwd: &Path) -> BundleOutcome {
                 ),
             };
         }
-        bundle = rebuild(&trimmed, &files, named_diff.as_ref());
+        bundle = rebuild(&trimmed, &files, named_diff.as_ref(), &skipped);
         debug_assert!(bundle.len() <= BUNDLE_MAX_BYTES);
     }
 
@@ -1076,6 +1240,154 @@ mod tests {
             }
             other => panic!("expected Bundled, got {other:?}"),
         }
+    }
+
+    /// A diff of `files` files of about `bytes` each, all adding `marker`.
+    fn big_diff(files: usize, bytes: usize, marker: &str) -> String {
+        let mut out = String::new();
+        for i in 0..files {
+            let _ = writeln!(out, "diff --git a/f{i}.rs b/f{i}.rs\n@@ -0,0 +1 @@");
+            for _ in 0..bytes / (marker.len() + 2) {
+                let _ = writeln!(out, "+{marker}");
+            }
+        }
+        out
+    }
+
+    fn bundled(outcome: BundleOutcome) -> String {
+        match outcome {
+            BundleOutcome::Bundled { bundle, .. } => bundle,
+            other => panic!("expected Bundled, got {other:?}"),
+        }
+    }
+
+    fn declined(outcome: BundleOutcome) -> String {
+        match outcome {
+            BundleOutcome::Declined { reason } => reason,
+            other => panic!("expected Declined, got {other:?}"),
+        }
+    }
+
+    /// A named diff over the per-file cap used to be dropped, and the review
+    /// went out with whatever the working tree held instead.
+    #[test]
+    fn a_large_named_diff_is_still_the_material() {
+        let dir = repo();
+        opt_in(dir.path());
+        fs::write(dir.path().join("stray.txt"), "unrelated_stray\n").unwrap();
+        let prompt = format!("Review the diff at {}/t.diff", dir.path().display());
+        // Over the per-file cap, then over the whole bundle's.
+        for files in [6, 20] {
+            fs::write(
+                dir.path().join("t.diff"),
+                big_diff(files, 4096, "the_change_under_review"),
+            )
+            .unwrap();
+            let bundle = bundled(bundle_review(&prompt, dir.path()));
+            assert!(bundle.contains("the_change_under_review"));
+            assert!(!bundle.contains("unrelated_stray"), "wrong material");
+            assert!(bundle.len() <= BUNDLE_MAX_BYTES, "len {}", bundle.len());
+        }
+    }
+
+    #[test]
+    fn a_named_file_that_does_not_fit_declines() {
+        let dir = repo();
+        opt_in(dir.path());
+        fs::write(dir.path().join("src.rs"), "fn a() { changed() }\n").unwrap();
+        fs::write(
+            dir.path().join("brief.md"),
+            "spec ".repeat(INLINE_FILE_MAX_BYTES),
+        )
+        .unwrap();
+        fs::write(dir.path().join("shot.png"), [0xff, 0xfe, 0x00]).unwrap();
+        for name in ["brief.md", "shot.png"] {
+            let prompt = format!("Review against {}/{name}", dir.path().display());
+            let reason = declined(bundle_review(&prompt, dir.path()));
+            assert!(reason.contains(name), "reason: {reason}");
+        }
+    }
+
+    fn head(dir: &Path) -> String {
+        git_out(dir, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string()
+    }
+
+    #[test]
+    fn a_named_commit_the_material_is_not_about_declines() {
+        let dir = repo();
+        opt_in(dir.path());
+        fs::write(dir.path().join("src.rs"), "fn a() { committed() }\n").unwrap();
+        git(dir.path(), &["add", "src.rs"]);
+        git(dir.path(), &["commit", "-q", "-m", "work"]);
+        fs::write(dir.path().join("stray.txt"), "unrelated_stray\n").unwrap();
+        let sha = head(dir.path());
+        for named in [
+            format!("Review commit {}.", &sha[..7]),
+            format!("Review `{sha}`"),
+            "Review HEAD~1..HEAD".to_string(),
+            "Review HEAD^ please".to_string(),
+        ] {
+            let reason = declined(bundle_review(&named, dir.path()));
+            assert!(reason.contains("not the diff at hand"), "{named}: {reason}");
+        }
+        // Hex that is no commit here is just a word.
+        bundled(bundle_review("Review the deadbeef handling.", dir.path()));
+    }
+
+    #[test]
+    fn naming_the_branchs_own_range_still_bundles() {
+        let dir = repo();
+        opt_in(dir.path());
+        git(dir.path(), &["add", BUNDLE_MARKER]);
+        git(dir.path(), &["commit", "-q", "-m", "opt in"]);
+        let base = head(dir.path());
+        git(
+            dir.path(),
+            &["update-ref", "refs/remotes/origin/main", &base],
+        );
+        let commit = |body: &str| {
+            fs::write(dir.path().join("src.rs"), body).unwrap();
+            git(dir.path(), &["add", "src.rs"]);
+            git(dir.path(), &["commit", "-q", "-m", "work"]);
+            // Short: a full hash trips the secret scan's long-run rule.
+            head(dir.path())[..10].to_string()
+        };
+        let first = commit("fn a() { one() }\n");
+        // The branch's only commit is the branch diff.
+        bundled(bundle_review(&format!("Review {first}"), dir.path()));
+        let second = commit("fn a() { two() }\n");
+        for named in [
+            format!("Review {}..{second}", &base[..10]),
+            format!("Review the change. Base: {} Head: {second}", &base[..10]),
+            "Review origin/main...HEAD".to_string(),
+        ] {
+            bundled(bundle_review(&named, dir.path()));
+        }
+        // One of two commits is not.
+        for named in [format!("Review {first}"), format!("Review {second}")] {
+            declined(bundle_review(&named, dir.path()));
+        }
+    }
+
+    #[test]
+    fn untracked_files_left_out_are_named_and_odd_names_are_not_lost() {
+        let dir = repo();
+        opt_in(dir.path());
+        fs::write(dir.path().join("caf\u{e9}.rs"), "fn accented() {}\n").unwrap();
+        fs::write(
+            dir.path().join("huge.txt"),
+            "x\n".repeat(INLINE_FILE_MAX_BYTES),
+        )
+        .unwrap();
+        let bundle = bundled(bundle_review(REVIEW_PROMPT, dir.path()));
+        assert!(bundle.contains("accented"), "bundle: {bundle}");
+        assert!(
+            bundle.contains("new files in this change that are not shown here (1): huge.txt"),
+            "bundle: {bundle}"
+        );
     }
 
     #[test]
