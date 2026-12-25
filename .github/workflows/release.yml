@@ -20,6 +20,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: The tag matches Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' offload/Cargo.toml | head -n1)
+          if [ "$GITHUB_REF_NAME" != "offload-v$version" ]; then
+            echo "tag $GITHUB_REF_NAME does not match offload-v$version in Cargo.toml"; exit 1
+          fi
       - uses: taiki-e/create-gh-release-action@v1
         with:
           # Without this the action rejects the tag: it expects `v<version>`

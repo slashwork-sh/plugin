@@ -32,11 +32,11 @@ of all declines.
 ## Hooks
 
 - `hooks/intercept.sh` (PreToolUse `Task|Agent`): the offloader. It shells to the
-  shared `slashwork-offload` core binary (`classify` for the consent gate,
-  `route` to dispatch) and renders the decision as a `deny` carrying the
-  artifact, or falls through to the local spawn. The classifier, secret scan,
-  and dispatch loop all live in the core (`offload/`), tested there; this hook is
-  the Claude Code glue. Tested by `hooks/intercept_test.sh` against a fake core.
+  shared `slashwork-offload` core binary's `hook` subcommand, which reads the
+  hook envelope and renders the decision as a `deny` carrying the artifact, or
+  prints nothing and the spawn runs locally. The classifier, consent gate, secret
+  scan, and dispatch loop all live in the core (`offload/`), tested there; this
+  hook is the Claude Code glue. Tested by `hooks/intercept_test.sh` against a fake core.
 - `hooks/install-core.sh` (SessionStart): fetches the pinned core binary into
   `~/.slashwork/bin` so `intercept.sh` has something to call. Idempotent (a
   `~/.slashwork/bin/.version` marker short-circuits a repeat), always exits 0,
@@ -65,14 +65,14 @@ of all declines.
 The core is versioned separately from the marketplace plugin and shipped as a
 prebuilt binary, so no Rust toolchain is needed on a user's machine:
 
-- `.github/workflows/release.yml` builds `slashwork-offload` for four targets
-  (linux/macOS x86_64 and arm64) on an `offload-v*` tag, attaching each as
+- `.github/workflows/release.yml` builds `slashwork-offload` for five targets
+  (linux/macOS x86_64 and arm64, windows x86_64) on an `offload-v*` tag, attaching each as
   `slashwork-offload-<target>.tar.gz` + a `.sha256`.
 - `hooks/install-core.sh` pins `VERSION` and fetches that exact release on
   SessionStart, verifying the checksum.
 
-To roll the core forward: cut the new release tag, bump `VERSION` in
-`hooks/install-core.sh`, and land them together. The next session-start install
+To roll the core forward, follow section 1 of `adapters/PUBLISHING.md`: the
+version lives in four files and the tag has to match them. The next session-start install
 swaps the binary in place. Until the first `offload-v0.1.0` tag exists, the
 fetch 404s and every spawn routes locally, exactly as before sign-in.
 

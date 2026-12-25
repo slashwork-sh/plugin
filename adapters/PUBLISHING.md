@@ -29,7 +29,7 @@ So `openclaw plugins install @slashwork/openclaw` is the one command on
 
 ## 0. What is already done
 
-- The core builds, lints clean under clippy pedantic, and passes 59 tests.
+- The core builds, lints clean under clippy pedantic, and passes its tests.
 - The Hermes adapter is verified against a live Hermes Agent v0.14.0: it loads,
   the real `pre_tool_call` path returns the artifact, and the retry guard holds.
 - The OpenClaw adapter is verified against a live openclaw 2026.6.33:
@@ -40,38 +40,38 @@ So `openclaw plugins install @slashwork/openclaw` is the one command on
 
 ## 1. Cut the core release (do this first)
 
-Both installers pin `offload-v0.3.0`, and the adapters' earn loops call the
-`goal` and `credits` subcommands, which only exist from v0.2.0 on.
+A change under `offload/` reaches nobody until a release is cut and both
+installers pin it. For each release:
 
-```
-git tag offload-v0.3.0
-git push origin offload-v0.3.0
-```
+1. Pick the next version, and set it in all four places. They must agree:
+   - `offload/Cargo.toml` (`version`)
+   - `offload/Cargo.lock` (the `slashwork-offload` entry; `cargo check` in
+     `offload/` updates it)
+   - `plugins/work/hooks/install-core.sh` (`VERSION`)
+   - `offload/dist/install.sh` (`VERSION`)
+2. Run the checks in `.github/workflows/ci.yml`.
+3. Tag the commit that carries the bump, and push the tag:
 
-That fires `.github/workflows/release.yml`, which builds five targets (two
-linux, two darwin, one windows) and attaches
-`slashwork-offload-<target>.tar.gz` plus a `.sha256` for each.
+   ```
+   V=$(sed -n 's/^version = "\(.*\)"/\1/p' offload/Cargo.toml | head -n1)
+   grep -n "offload-v$V" plugins/work/hooks/install-core.sh offload/dist/install.sh   # both must match
+   git tag "offload-v$V"
+   git push origin "offload-v$V"
+   ```
 
-**Tag v0.3.0 before or with the merge, not after.** This is a real change from
-how v0.2.0 shipped, and it is the one ordering mistake that hurts.
-
-Through v0.2.0 the gap was safe: a missing tag meant `install-core.sh` 404'd,
-the SessionStart hook swallowed it, users kept the binary they already had, and
-`intercept.sh` carried enough logic to keep working on an older core. It only
-missed new subcommands.
-
-That is no longer true. `intercept.sh` is a shim now, and the only thing it
-does is call `slashwork-offload hook`. That subcommand ships in v0.3.0. A core
-from v0.1.0 or v0.2.0 answers it with a usage error, so the shim falls through
-to a local spawn every time. Merging this to `main` without the tag turns the
-offloader inert **for every user on every platform**, not just the Windows ones
-it is meant to fix, and it stays inert until the tag lands and each session's
-SessionStart hook pulls the new binary.
+   That fires `.github/workflows/release.yml`, which refuses a tag that does not
+   match `Cargo.toml`, then builds five targets (two linux, two darwin, one
+   windows) and attaches `slashwork-offload-<target>.tar.gz` plus a `.sha256`
+   for each.
+4. Merge the bump to `main` once the assets are up, not before. Until the
+   pinned release exists, a new install has no core and every spawn runs
+   locally, and `install-core.sh` waits an hour after a failed download before
+   it tries again.
 
 Verify, on the release and then on a machine:
 
 ```
-gh release view offload-v0.3.0                  # expect 10 assets (5 targets x2)
+gh release view "offload-v$V"                   # expect 10 assets (5 targets x2)
 curl -fsSL https://raw.githubusercontent.com/slashwork-sh/plugin/main/offload/dist/install.sh | sh
 ~/.slashwork/bin/slashwork-offload goal 30m     # {"mode":"time","seconds":1800}
 echo '{}' | ~/.slashwork/bin/slashwork-offload hook; echo "exit=$?"   # no output, exit=0
@@ -93,7 +93,7 @@ repo generated out of `adapters/hermes`.
 ```
 bash adapters/hermes/sync-plugin-repo.sh          # writes ../hermes-plugin
 cd ../hermes-plugin
-python3 -m unittest test_hermes.py                # 35 tests
+python3 -m unittest test_hermes.py
 git init -b main && git add -A
 git commit -m "sync from slashwork-sh/plugin"
 gh repo create slashwork-sh/hermes-plugin --public --source=. --push
